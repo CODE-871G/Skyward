@@ -586,6 +586,10 @@ wipe = "Xóa dữ liệu"
 relabel = "Sửa ngữ cảnh SELinux"
 filesystems = "Hệ thống tệp"
 
+[tablet]
+my_device = "Thiết bị của tôi"
+busy = "Hãy hoàn tất thao tác này hoặc quay lại trước"
+
 [home]
 tap_to_see_why = "Nhấn để xem lý do"
 no_second_system = "Chưa có hệ thống thứ hai"
@@ -611,6 +615,8 @@ both_slots = "Phiên bản mới được ghi vào phân vùng recovery của kh
 reboot_to_use = "Sau khi cập nhật, hãy khởi động lại vào recovery để dùng phiên bản mới."
 
 [settings]
+orientation = "Hướng màn hình"
+auto_rotate = "Tự động xoay"
 light_mode = "Chế độ sáng"
 dark_mode = "Chế độ tối"
 brightness = "Độ sáng"
@@ -637,6 +643,9 @@ edl_note = "Chế độ tải xuống khẩn cấp của Qualcomm"
 power_off = "Tắt nguồn"
 
 [specs]
+typical_capacity = "Dung lượng pin (điển hình)"
+gauge_capacity = "Dung lượng thiết kế (bộ đo)"
+full_charge_capacity = "Dung lượng khi sạc đầy"
 model = "Kiểu máy"
 processor = "Bộ xử lý"
 ram = "RAM"

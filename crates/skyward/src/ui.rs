@@ -6,6 +6,7 @@ use crate::relabel;
 use crate::input::{monotonic_ms, Event, Inputs};
 use crate::merge;
 use crate::partwork;
+use crate::orientation::Sensor;
 use crate::pty;
 use crate::readings::{Reading, Readings};
 use crate::secure;
@@ -42,6 +43,7 @@ use skyward_ui::app::{
 };
 use skyward_ui::fmt::TimeZone;
 use skyward_ui::settings::Keeper;
+use skyward_ui::rotation::{Rotation, Turn};
 use skyward_ui::surface::kms::KmsSurface;
 use skyward_ui::{Canvas, Fonts, Lang, Surface};
 use skyward_vab::{Merge, Standing};
@@ -91,7 +93,7 @@ struct Backlight {
 }
 
 impl Backlight {
-    fn open() -> Result<Self> {
+    fn open(normal_brightness: Option<u32>) -> Result<Self> {
         let mut dirs: Vec<PathBuf> = fs::read_dir("/sys/class/backlight")
             .context("read /sys/class/backlight")?
             .map(|e| e.map(|e| e.path()))
@@ -111,7 +113,14 @@ impl Backlight {
                 .parse()
                 .with_context(|| format!("parse {name}"))
         };
-        let top = normal_max(read("max_brightness")?)?;
+        let max = read("max_brightness")?;
+        let top = match normal_brightness {
+            Some(top) => {
+                ensure!(top > 0 && top <= max, "configured normal brightness {top} out of {max}");
+                top
+            }
+            None => normal_max(max)?,
+        };
         let level = read("brightness")?;
         Ok(Backlight { path: dir.join("brightness"), top, level })
     }
@@ -652,6 +661,7 @@ fn erase_stop(stop: wipe::Stop) -> EraseStop {
         wipe::Stop::Refused(wipe::Refusal::Update(hold)) => EraseStop::Update(hold),
         wipe::Stop::Refused(wipe::Refusal::NotRebuilt) => EraseStop::NotRebuilt,
         wipe::Stop::Refused(wipe::Refusal::NoCache) => EraseStop::NoCache,
+        wipe::Stop::NotStarted(e) => EraseStop::NotStarted(format!("{e:#}")),
         wipe::Stop::Closed(why) => EraseStop::Closed(why),
         wipe::Stop::Locked(users) => EraseStop::Locked(users),
         wipe::Stop::Failed(step, e) => EraseStop::Failed(part(step), format!("{e:#}")),
@@ -722,7 +732,7 @@ struct Pending {
 }
 
 /// Start installing the package the system asked for.
-fn install_asked(programs: &[Service], app: &App, pending: Pending) -> Result<Installer> {
+fn install_asked(programs: &[Service], cfg: &DeviceConfig, app: &App, pending: Pending) -> Result<Installer> {
     if pending.needs == Needs::Cache {
         let cache = wipe::cache()?.context("the phone has no cache partition")?;
         let at = Path::new(&cache.mount_point);
@@ -731,7 +741,7 @@ fn install_asked(programs: &[Service], app: &App, pending: Pending) -> Result<In
             mount::mount_ro(Path::new(&fstab::device(&cache)?), at)?;
         }
     }
-    Installer::asked(pending.package, pending.retry, detach(programs.to_vec()), install_options(app))
+    Installer::asked(pending.package, pending.retry, detach(programs, cfg), install_options(app))
 }
 
 /// Where a reboot rescue asked for goes: the target, and whether it is
@@ -1018,12 +1028,26 @@ fn set_slot(slot: skyward_vab::Slot) -> Result<skyward_vab::BootSlots, String> {
 /// What has to happen before an update writes over the installed system's
 /// partitions: the files the phone's own programs run from stay in memory,
 /// and the booted slot's partitions come off.
-fn detach(services: Vec<Service>) -> Detach {
+fn detach(services: &[Service], cfg: &DeviceConfig) -> Detach {
+    let services = services.to_vec();
+    let wlan = cfg.wlan.clone();
+    let sources = cfg.modules.sources.clone();
     Box::new(move || {
         let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
         let mounted = skyward_vab::mounted_partitions(slot)?;
-        let busy = services::pin(&services, &mounted)?;
-        skyward_vab::release_partitions(slot, &busy)
+        if let Some(wlan) = &wlan {
+            if let Err(e) = wlan::preserve(wlan, &sources) {
+                // A damaged vendor can arrive here precisely to be repaired.
+                if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                    skyward_sys::kmsg(&format!("installed WLAN runtime is incomplete, continuing release: {e:#}"))?;
+                } else {
+                    return Err(e);
+                }
+            }
+        }
+        secure::preserve_bundles(&mounted)?;
+        let busy = services::pin(&services, &mounted, wlan.as_ref().map(|w| w.supplicant.as_str()))?;
+        skyward_vab::release_partitions(&mounted, &busy)
     })
 }
 
@@ -1040,6 +1064,19 @@ const SCAN_EVERY: Duration = Duration::from_secs(10);
 
 fn wlan_worker(w: &Option<wlan::Worker>) -> Result<&wlan::Worker> {
     w.as_ref().context("the phone's WLAN is not brought up")
+}
+
+/// Resolve the installed system's libraries only after its partitions are
+/// mounted. Fastboot starts without them and enters recovery in this process.
+fn start_wlan(cfg: &DeviceConfig, servers: &Servers) -> Result<Option<wlan::Worker>> {
+    cfg.wlan.as_ref().map(|w| {
+        let modules = cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<Vec<_>>>()?;
+            let libraries = secure::libraries().unwrap_or_else(|e| {
+                let _ = skyward_sys::kmsg(&format!("the vendor interface's libraries are not open: {e:#}"));
+                None
+            });
+        wlan::Worker::start(w.clone(), modules, libraries, servers.clone())
+    }).transpose()
 }
 
 /// The installed system, as the update server is told of it.
@@ -1096,6 +1133,16 @@ fn wait(fds: &[i32], timeout_ms: i32) -> Result<()> {
     Ok(())
 }
 
+fn present(surface: &mut KmsSurface, screen: &Canvas, rotation: Rotation, native: &mut Option<Canvas>) -> Result<()> {
+    if rotation == Rotation::Native {
+        return surface.present(screen);
+    }
+    let (w, h) = surface.size();
+    let out = native.get_or_insert_with(|| Canvas::new(w, h));
+    rotation.paint(screen, out);
+    surface.present(out)
+}
+
 /// How work on files ended, as its page tells it.
 fn job_end(end: filework::End) -> JobEnd {
     match end {
@@ -1141,6 +1188,15 @@ struct Pages<'a> {
     surface: KmsSurface,
     /// The frame last drawn.
     screen: Canvas,
+    rotation: Rotation,
+    native: Option<Canvas>,
+    turn: Option<Turn>,
+    turn_canvas: Option<Canvas>,
+    blocked_touch: bool,
+    orientation: Option<Sensor>,
+    ui_started: Instant,
+    first_frame: bool,
+    first_touch: bool,
     inputs: Inputs,
     started: Instant,
     /// Whether the wait for a touch panel to come up is over.
@@ -1248,6 +1304,7 @@ impl<'a> Pages<'a> {
     /// kept from the starts before leave them, with none of the work the
     /// request asks for started yet.
     fn open(cfg: &'a DeviceConfig, programs: &'a [Service], font: &Path, mono: &Path, request: bcb::Request, start: Screen, dump: Option<&'a Path>) -> Result<Pages<'a>> {
+        let ui_started = Instant::now();
         if cfg.display.density == 0 {
             return Err(anyhow!("{}: [display] density is required to lay out the UI", cfg.device.codename));
         }
@@ -1273,11 +1330,11 @@ impl<'a> Pages<'a> {
             surface.settle()?;
         }
         eprintln!("display {}", surface.describe());
-        let inputs = Inputs::open(w, h, cfg.touch.writes.clone())?;
+        let inputs = Inputs::open(w, h, cfg.touch.clone())?;
         let started = Instant::now();
         let control = Control::open()?;
-        let haptics = cfg.haptics.as_ref().map(Haptics::open).transpose()?;
-        let backlight = Backlight::open()?;
+        let haptics = cfg.haptics.as_ref().filter(|_| cfg.device.supports_vibration != Some(false)).map(Haptics::open).transpose()?;
+        let backlight = Backlight::open(cfg.display.normal_brightness)?;
         let first = match &request.work {
             Work::Fastboot => Screen::Fastboot,
             Work::PromptWipeData => Screen::CantStart,
@@ -1305,6 +1362,7 @@ impl<'a> Pages<'a> {
         let locale = request.locale.as_deref().or(info.locale.as_deref());
         let named = locale.map(Lang::for_locale).transpose()?;
         app.take_settings(kept.settings(), named);
+        app.configure_device(cfg);
         let keeper = Keeper::new(&kept);
         skyward_sys::kmsg(&format!(
             "the pages speak {:?}, {}, and the locale named is {}",
@@ -1326,7 +1384,11 @@ impl<'a> Pages<'a> {
             app.set_boot_slots(read_slots());
         }
         app.set_asked(asked(&request));
-        let screen = Canvas::new(w, h);
+        let rotation = app.rotation();
+        let (logical_w, logical_h) = rotation.size(w, h);
+        app.resize(logical_w, logical_h);
+        let screen = Canvas::new(logical_w, logical_h);
+        let orientation = cfg.orientation.as_ref().filter(|_| cfg.device.tablet).map(Sensor::new);
         // A page sliding over another draws on three screens' worth of canvas
         // besides the panel's: made ready now, the first slide finds them so.
         Canvas::keep_ready(w, h, 3);
@@ -1404,6 +1466,15 @@ impl<'a> Pages<'a> {
             fonts,
             surface,
             screen,
+            rotation,
+            native: None,
+            turn: None,
+            turn_canvas: None,
+            blocked_touch: false,
+            orientation,
+            ui_started,
+            first_frame: true,
+            first_touch: true,
             inputs,
             started,
             touch_known: false,
@@ -1473,12 +1544,12 @@ impl<'a> Pages<'a> {
             }
             Work::Sideload { .. } => {
                 self.app.start_sideload();
-                self.installer = Some(Installer::start(detach(self.programs.to_vec()), install_options(&self.app))?);
+                self.installer = Some(Installer::start(detach(self.programs, self.cfg), install_options(&self.app))?);
                 self.sideloading = true;
             }
             Work::Rescue => {
                 self.app.start_rescue();
-                self.installer = Some(Installer::rescue(detach(self.programs.to_vec()), install_options(&self.app))?);
+                self.installer = Some(Installer::rescue(detach(self.programs, self.cfg), install_options(&self.app))?);
                 self.sideloading = true;
             }
             Work::Update(update) => {
@@ -1499,7 +1570,7 @@ impl<'a> Pages<'a> {
                             self.decryptor = Some(Decryptor::start(decrypt::Job::Open)?);
                             self.pending = Some(wanted);
                         }
-                        Needs::Nothing | Needs::Cache => self.installer = Some(install_asked(self.programs, &self.app, wanted)?),
+                        Needs::Nothing | Needs::Cache => self.installer = Some(install_asked(self.programs, self.cfg, &self.app, wanted)?),
                     }
                 }
             }
@@ -1564,15 +1635,8 @@ impl<'a> Pages<'a> {
         }
         // The WLAN starts off. Without the bundle of the vendor interface's
         // libraries the supplicant does not start, and the WLAN page says why.
-        if let Some(w) = &cfg.wlan {
-            self.app.state.wlan = Some(Wlan::default());
-            let modules = cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<Vec<_>>>()?;
-            let libraries = secure::libraries().unwrap_or_else(|e| {
-                let _ = skyward_sys::kmsg(&format!("the vendor interface's libraries are not open: {e:#}"));
-                None
-            });
-            self.wlan = Some(wlan::Worker::start(w.clone(), modules, libraries, self.servers.clone())?);
-        }
+        self.app.state.wlan = cfg.wlan.as_ref().map(|_| Wlan::default());
+        self.wlan = if self.fastboot { None } else { start_wlan(cfg, &self.servers)? };
         self.scanned_at = Instant::now();
         self.app.state.update_server = cfg.update.is_some();
         self.drive_at = Instant::now();
@@ -1585,6 +1649,7 @@ impl<'a> Pages<'a> {
     /// stands.
     fn turn(&mut self, sleeper: &Sleeper, uevents: &uevent::Listener) -> Result<()> {
         let now = monotonic_ms();
+        self.rotate(now)?;
         if self.leave_at.is_some_and(|at| now >= at) {
             self.leave_at = None;
             power(self.leave)?;
@@ -1638,6 +1703,44 @@ impl<'a> Pages<'a> {
         self.shell_told()?;
         self.take_in(drive_told, now)?;
         self.offer_storage(now)
+    }
+
+    /// Follow stable sensor readings and rebuild the pages in the new direction.
+    fn rotate(&mut self, now: u64) -> Result<()> {
+        let (w, h) = self.surface.size();
+        if let Some(sensor) = &mut self.orientation
+            && let Some(direction) = sensor.read(self.app.rotation_enabled(), now)
+            && self.turn.is_none() && !self.blocked_touch {
+            self.app.follow_rotation(direction);
+        }
+        if (self.turn.as_ref().is_some_and(|turn| turn.done(now)) || !self.app.display_on()) && self.turn.take().is_some() {
+            self.app.redraw();
+        }
+        if self.app.rotation() != self.rotation {
+            let animate = self.app.display_on() && self.app.screen() != Screen::Fastboot && !self.first_frame;
+            let before = if animate {
+                let mut before = Canvas::new(w, h);
+                self.rotation.paint(&self.screen, &mut before);
+                Some(before)
+            } else { None };
+            let previous = self.rotation;
+            self.rotation = self.app.rotation();
+            let (logical_w, logical_h) = self.rotation.size(w, h);
+            self.app.resize(logical_w, logical_h);
+            self.screen = Canvas::new(logical_w, logical_h);
+            let (rows, cols) = self.app.term_size(&self.fonts);
+            self.app.term_resized(rows, cols);
+            if let Some(shell) = &mut self.shell {
+                shell.resize(rows, cols)?;
+            }
+            if let Some(before) = before {
+                self.app.compose(&mut self.screen, &self.fonts, &self.info, &self.shown_clock, now);
+                let after = self.native.get_or_insert_with(|| Canvas::new(w, h));
+                self.rotation.paint(&self.screen, after);
+                self.turn = Some(Turn::new(&before, after, previous, self.rotation, monotonic_ms()));
+            }
+        }
+        Ok(())
     }
 
     /// What time passing asks for: the motor's clicks and ticks, and the
@@ -1722,10 +1825,22 @@ impl<'a> Pages<'a> {
         let mut shown = false;
         if panel.is_some() {
             // A display turned off comes on again with a frame drawn for it.
-            if self.app.take_dirty() || !self.surface.is_on() {
+            if self.app.take_dirty() || !self.surface.is_on() || self.turn.is_some() {
                 let t0 = Instant::now();
-                self.app.compose(&mut self.screen, &self.fonts, &self.info, &self.shown_clock, now);
-                self.surface.present(&self.screen)?;
+                if let Some(turn) = &mut self.turn {
+                    let (w, h) = self.surface.size();
+                    let out = self.turn_canvas.get_or_insert_with(|| Canvas::new(w, h));
+                    turn.paint(out, self.app.theme().pal.bg, now);
+                    self.surface.present(out)?;
+                } else {
+                    self.app.compose(&mut self.screen, &self.fonts, &self.info, &self.shown_clock, now);
+                    present(&mut self.surface, &self.screen, self.rotation, &mut self.native)?;
+                }
+                if self.first_frame || (self.ui_started.elapsed() < Duration::from_secs(15) && t0.elapsed() >= Duration::from_millis(250)) {
+                    skyward_sys::kmsg(&format!("UI frame {:?}: {} ms, {} ms since UI start, first={}",
+                        self.app.screen(), t0.elapsed().as_millis(), self.ui_started.elapsed().as_millis(), self.first_frame))?;
+                }
+                self.first_frame = false;
                 eprintln!("frame {:?} in {} ms", self.app.screen(), t0.elapsed().as_millis());
                 if let Some(path) = self.dump {
                     fs::write(path, &self.screen.data).with_context(|| format!("write {}", path.display()))?;
@@ -1738,7 +1853,7 @@ impl<'a> Pages<'a> {
             // to 0 and the display off, so an OLED that floors the backlight
             // above zero rather than cutting it shows nothing as it goes off.
             self.screen.data.fill(0);
-            self.surface.present(&self.screen)?;
+            present(&mut self.surface, &self.screen, self.rotation, &mut self.native)?;
             self.surface.settle()?;
             self.blanked = true;
         }
@@ -1782,7 +1897,7 @@ impl<'a> Pages<'a> {
         let until_due = self.app.deadline(now).map(|d| d.saturating_sub(now) as i32);
         // A resting panel turns off once its rest is over.
         let rest_left = self.rested_at.map(|at| REST.saturating_sub(at.elapsed()).as_millis() as i32);
-        let timeout = if ahead { 0 } else { until_due.into_iter().chain(rest_left).min().map_or(1000, |t| t.clamp(floor, 1000)) };
+        let timeout = if ahead || self.turn.is_some() { 0 } else { until_due.into_iter().chain(rest_left).min().map_or(1000, |t| t.clamp(floor, 1000)) };
         sleeper.allow(self.may_sleep()?);
         let mut fds = vec![self.inputs.fd(), uevents.fd(), sleeper.fd()];
         if let Some(i) = &self.installer {
@@ -1834,6 +1949,7 @@ impl<'a> Pages<'a> {
             fds.push(s.fd());
         }
         fds.push(self.readings.fd());
+        if let Some(fd) = self.orientation.as_ref().and_then(Sensor::fd) { fds.push(fd); }
         wait(&fds, timeout)
     }
 
@@ -1947,11 +2063,11 @@ impl Pages<'_> {
                 }
                 if wipe_after {
                     ensure!(self.eraser.is_none(), "erasing is under way already");
-                    self.eraser = Some(factory_reset(&mut self.app, false, false, None)?);
+                    self.eraser = Some(factory_reset(&mut self.app, false, leaves, None)?);
                     self.erase_leaves = leaves;
                 } else if cache_after && self.app.state.cache_partition {
                     ensure!(self.eraser.is_none(), "erasing is under way already");
-                    self.eraser = Some(parts_wipe(&mut self.app, vec![Step::Cache], &self.cfg.wipe.logs, false, None)?);
+                    self.eraser = Some(parts_wipe(&mut self.app, vec![Step::Cache], &self.cfg.wipe.logs, leaves, None)?);
                     self.erase_leaves = leaves;
                 } else if leaves {
                     self.leave_at = Some(now + LEAVE_AFTER_MS);
@@ -2406,7 +2522,7 @@ impl Pages<'_> {
                     self.app.asked_locked(user, now);
                     self.pending = Some(wanted);
                 }
-                _ => self.installer = Some(install_asked(self.programs, &self.app, wanted)?),
+                _ => self.installer = Some(install_asked(self.programs, self.cfg, &self.app, wanted)?),
             }
         }
         Ok(())
@@ -2489,7 +2605,19 @@ impl Pages<'_> {
                     skyward_sys::kmsg(&format!("asked on the recovery socket: {asked:?}"))?;
                     answer(asked, self.fastboot)
                 }
-                Incoming::Input(Event::Touch(t, at)) => self.app.touch(t, &self.fonts, at),
+                Incoming::Input(Event::Touch(t, at)) => {
+                    if self.turn.is_some() || self.blocked_touch {
+                        self.blocked_touch = t != skyward_ui::app::Touch::Up;
+                        continue;
+                    }
+                    if self.first_touch {
+                        skyward_sys::kmsg(&format!("first touch delivered: {} ms since UI start, event age {} ms",
+                            self.ui_started.elapsed().as_millis(), monotonic_ms().saturating_sub(at)))?;
+                        self.first_touch = false;
+                    }
+                    let (w, h) = self.surface.size();
+                    self.app.touch(self.rotation.touch(t, w, h), &self.fonts, at)
+                },
                 Incoming::Input(Event::Key(k, true)) => self.app.key(k, now),
                 Incoming::Input(Event::Key(k, false)) => self.app.key_up(k, now),
             };
@@ -2541,18 +2669,18 @@ impl Pages<'_> {
             }
             Effect::Sideload => {
                 if self.may_install(now)? {
-                    self.installer = Some(Installer::start(detach(self.programs.to_vec()), install_options(&self.app))?);
+                    self.installer = Some(Installer::start(detach(self.programs, self.cfg), install_options(&self.app))?);
                     self.sideloading = true;
                 }
             }
             Effect::InstallFile(place, path) => {
                 if self.may_install(now)? {
-                    self.installer = Some(Installer::open(in_place(place, &path), detach(self.programs.to_vec()), install_options(&self.app))?);
+                    self.installer = Some(Installer::open(in_place(place, &path), detach(self.programs, self.cfg), install_options(&self.app))?);
                 }
             }
             Effect::InstallPath(path) => {
                 if self.may_install(now)? {
-                    self.installer = Some(Installer::open(PathBuf::from(path), detach(self.programs.to_vec()), install_options(&self.app))?);
+                    self.installer = Some(Installer::open(PathBuf::from(path), detach(self.programs, self.cfg), install_options(&self.app))?);
                 }
             }
             Effect::Flash { partition, place, pick } => {
@@ -2964,7 +3092,7 @@ impl Pages<'_> {
             device: self.cfg.device.codename.clone(),
             android: self.info.android.clone(),
             skipped: self.cfg.backup.data_skipped.clone(),
-            detach: detach(self.programs.to_vec()),
+            detach: detach(self.programs, self.cfg),
         };
         self.backuper = Some(backup::Worker::start(backup::Task::Restore(task))?);
         self.app.backup_started(true, place, true);
@@ -3011,10 +3139,12 @@ impl Pages<'_> {
         skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)?;
         let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
         crate::prepare(self.cfg, slot)?;
+        self.wlan = start_wlan(self.cfg, &self.servers)?;
         self.read_at = Instant::now();
         read_details(self.cfg, &mut self.info, &mut self.unread.details)?;
         self.fastboot = false;
         self.app.enter_recovery();
+        self.app.configure_device(self.cfg);
         if let Some(w) = self.systems_worker.as_mut() {
             w.send(systems::Task::Resume);
         }

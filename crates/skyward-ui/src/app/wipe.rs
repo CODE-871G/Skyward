@@ -66,6 +66,8 @@ pub struct Erase {
 /// Why erasing did not start, or stopped short.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EraseStop {
+    /// Data was closed, but the factory reset could not start.
+    NotStarted(String),
     /// An update has to be finished by the system first.
     Update(Hold),
     /// The system does not make an emptied data partition afresh as it
@@ -126,6 +128,8 @@ impl App {
         }
         if data_gone {
             self.state.data = Data::Erased;
+        } else if matches!(outcome, Err(EraseStop::NotStarted(_))) {
+            self.state.data = Data::Closed;
         }
         self.state.erase.outcome = Some(outcome);
         self.refresh();
@@ -238,6 +242,16 @@ mod tests {
         assert_eq!(tap_at(&mut app, &f, &i, Action::RebootTo(Target::System), later), vec![Effect::Reboot(Target::System)]);
         assert_eq!(tap_at(&mut app, &f, &i, Action::Dismiss, later), vec![Effect::Dismiss]);
         assert_eq!(app.screen(), Screen::Home);
+    }
+
+    #[test]
+    fn a_busy_metadata_volume_leaves_all_parts_unwiped_and_data_ready_to_reopen() {
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        app.state.data = Data::Open;
+        app.erase_started(true, false, vec![Part::Data, Part::Metadata]);
+        app.erase_ended(Err(EraseStop::NotStarted("metadata is still in use".into())), 0);
+        assert_eq!(app.state.erase.done, 0);
+        assert_eq!(app.state.data, Data::Closed);
     }
 
     #[test]

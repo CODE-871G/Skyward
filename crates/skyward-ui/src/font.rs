@@ -299,7 +299,7 @@ impl Fonts {
 /// The typefaces the recovery image carries, from the repository.
 #[cfg(test)]
 pub(crate) fn bundled() -> Fonts {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../resources/fonts");
+    let dir = if cfg!(target_os = "android") { "/skyward" } else { concat!(env!("CARGO_MANIFEST_DIR"), "/../../resources/fonts") };
     Fonts::load(format!("{dir}/MiSansVF.ttf"), 0, format!("{dir}/KirkMono-Regular.ttf")).unwrap()
 }
 

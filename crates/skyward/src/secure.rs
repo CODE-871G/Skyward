@@ -181,6 +181,30 @@ fn bundle(name: &str) -> Result<Option<PathBuf>> {
     Ok(Some(at))
 }
 
+/// The kernel's loop file also holds the partition open; it is invisible
+/// in the service processes' fd lists. Keep the two runtime bundles the
+/// recovery actually mounted independent of super, once per boot, just
+/// before the first operation that could overwrite them.
+pub fn preserve_bundles(mounted: &[skyward_vab::Mounted]) -> Result<()> {
+    let vndk = skyward_sys::prop(VENDOR_INTERFACE).map(|v| format!("com.android.vndk.v{v}"));
+    for name in [Some(RUNTIME_BUNDLE), vndk.as_deref()].into_iter().flatten() {
+        let at = Path::new(BUNDLE_MOUNT).join(name);
+        let Some(shown) = skyward_block::mount::visible(&at)? else { continue };
+        let (major, minor) = shown.device;
+        if major != 7 { continue; }
+        let node = fs::canonicalize(format!("/sys/dev/block/{major}:{minor}"))?;
+        let sys = node.join("loop/backing_file");
+        let source = fs::read_to_string(&sys).with_context(|| format!("read {}", sys.display()))?;
+        let source = Path::new(source.trim_end());
+        if mounted.iter().any(|m| source.starts_with(&m.mount_point)) {
+            let device = Path::new("/dev/block").join(node.file_name().context("loop device has no sysfs name")?);
+            skyward_block::loopdev::preserve(&device, source)?;
+            skyward_sys::kmsg(&format!("preserved {name} before releasing {}", source.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Where the filesystem lies inside a bundle.
 fn image(file: &Path) -> Result<(u64, u64)> {
     let f = fs::File::open(file).with_context(|| format!("open {}", file.display()))?;
@@ -347,5 +371,37 @@ fn answering_again(was: Option<u32>) -> Result<()> {
             anyhow::bail!("the service directory did not come back");
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    #[test]
+    #[ignore = "uses a temporary read-only loop in recovery"]
+    fn loop_keeps_original_bytes_after_its_backing_changes() -> Result<()> {
+        let file = tempfile::NamedTempFile::new_in("/tmp")?;
+        let mut writer = file.reopen()?;
+        writer.write_all(&[0x11; 4096])?;
+        writer.write_all(&[0x22; 4096])?;
+        writer.sync_all()?;
+        let loopdev = skyward_block::loopdev::attach(file.path(), 4096, 4096)?;
+        let result = (|| -> Result<()> {
+            let other = tempfile::NamedTempFile::new_in("/tmp")?;
+            assert!(skyward_block::loopdev::preserve(&loopdev, other.path()).is_err());
+            skyward_block::loopdev::preserve(&loopdev, file.path())?;
+            writer.seek(SeekFrom::Start(4096))?;
+            writer.write_all(&[0xff; 4096])?;
+            writer.sync_all()?;
+            let mut bytes = Vec::new();
+            fs::File::open(&loopdev)?.read_to_end(&mut bytes)?;
+            ensure!(bytes == [0x22; 4096], "loop lost the original offset or contents");
+            Ok(())
+        })();
+        let status = std::process::Command::new("/system/bin/losetup").arg("-d").arg(loopdev).status()?;
+        ensure!(status.success(), "release temporary loop");
+        result
     }
 }

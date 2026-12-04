@@ -165,6 +165,7 @@ fn disable(package_size: u64, tell: &mut dyn FnMut(Event)) -> Result<(), Stop> {
 /// carries no e2fsck of its own, the installed system's is copied out
 /// first.
 fn unshare(slot: Slot, tell: &mut dyn FnMut(Event)) -> Result<(), Stop> {
+    skyward_vab::mount_metadata().map_err(|e| Stop::Failed(said(&e)))?;
     let bases = skyward_vab::slot_bases(slot).map_err(|e| Stop::Failed(said(&e)))?;
     tell(Event::Listed(bases.clone()));
     let mut held = Vec::new();
@@ -314,15 +315,14 @@ fn reach<T>(part: &Part, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
             done
         }
         Part::Entry(entry) => {
-            let at = Path::new(&entry.mount_point);
-            let mounted = mount::is_mount_point(at)?;
-            if mounted {
-                mount::umount(at)?;
-            }
             let device = PathBuf::from(fstab::device(entry)?);
+            let mounts = mount::release(&device)?;
             let done = work(&device);
-            if mounted {
-                mount::mount_ro(&device, at)?;
+            if let Err(remount) = mount::restore(&device, &mounts) {
+                return Err(match done {
+                    Err(e) => e.context(format!("also failed to restore mounts for {}: {remount:#}", device.display())),
+                    Ok(_) => remount,
+                });
             }
             done
         }

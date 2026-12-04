@@ -431,6 +431,7 @@ pub fn erase_stop(l: Lang, s: &EraseStop) -> (String, Option<String>) {
         EraseStop::NotRebuilt => (said(stopped::NOT_REBUILT), None),
         EraseStop::NoCache => (said(stopped::NO_CACHE), None),
         EraseStop::Erased => (said(stopped::ERASED), None),
+        EraseStop::NotStarted(why) => (said(texts::wipe::NOT_WIPED), Some(why.clone())),
         EraseStop::Closed(why) => (said(stopped::CLOSED), Some(why.clone())),
         EraseStop::Locked(locked) => (stopped::locked(l, before_characters(l, &users(l, locked))), None),
         EraseStop::Failed(p, why) => {
@@ -850,6 +851,7 @@ pub fn refusal(l: Lang, r: &Refusal, codename: &str, source: Source, zone: &Time
         (Refusal::OlderPatch { package, installed }, _) => refused::older_patch(l, package, installed),
         (Refusal::NoPartition, _) => said(refused::NO_PARTITION),
         (Refusal::Battery { level, charging }, _) => refused::battery(l, level, skyward_install::least_charge(*charging)),
+        (Refusal::AwaitingCleanup, _) => refused::pending(l, l.pick(texts::update::standing::CLEARED_NEXT_START)),
         (Refusal::Pending(state), _) => refused::pending(l, snapshot(l, state)),
         (Refusal::OldHost, _) => said(refused::OLD_HOST),
         (Refusal::Unsigned, _) => said(refused::UNSIGNED),
@@ -1491,6 +1493,10 @@ mod tests {
         assert_eq!(
             refusal(Lang::En, &Refusal::Pending(SnapshotState::Snapshotted), "ishtar", pc, china()),
             "Update written, waiting to merge. Reboot to the system to finish the last update, then try again."
+        );
+        assert_eq!(
+            refusal(HANS, &Refusal::AwaitingCleanup, "sheng", pc, china()),
+            "下次启动系统时将清理更新留下的文件。请重启到系统，完成上一次更新后重试。"
         );
         assert_eq!(failure(HANS, &Failure::Engine(26), pc), ("更新包签名验证失败，请发送官方更新包。".into(), Some("错误代码：26".into())));
         assert_eq!(failure(Lang::Hant, &Failure::Engine(26), pc), ("更新檔簽章驗證失敗，請傳送官方更新檔。".into(), Some("錯誤代碼：26".into())));

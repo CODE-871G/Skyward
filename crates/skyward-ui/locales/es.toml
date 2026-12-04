@@ -591,6 +591,10 @@ wipe = "Borrar datos"
 relabel = "Corregir contextos SELinux"
 filesystems = "Sistemas de archivos"
 
+[tablet]
+my_device = "Mi dispositivo"
+busy = "Termina la operación o vuelve atrás"
+
 [home]
 tap_to_see_why = "Toca para ver el motivo"
 no_second_system = "Sin segundo sistema"
@@ -616,6 +620,8 @@ both_slots = "La nueva versión se escribe en la partición recovery de la ranur
 reboot_to_use = "Después de actualizar, reinicia en recovery para usar la nueva versión."
 
 [settings]
+orientation = "Orientación de pantalla"
+auto_rotate = "Giro automático"
 light_mode = "Modo claro"
 dark_mode = "Modo oscuro"
 brightness = "Brillo"
@@ -642,6 +648,9 @@ edl_note = "Descarga de emergencia de Qualcomm"
 power_off = "Apagar"
 
 [specs]
+typical_capacity = "Capacidad de la batería (típica)"
+gauge_capacity = "Capacidad de diseño (medidor)"
+full_charge_capacity = "Capacidad a plena carga"
 model = "Modelo"
 processor = "Procesador"
 ram = "RAM"

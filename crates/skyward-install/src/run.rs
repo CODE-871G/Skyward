@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 /// What runs right before update_engine or an install script starts
 /// writing. Either may write over the installed system's partitions, so
 /// whatever still runs from them has to move off first.
-pub type Detach = Box<dyn FnOnce() -> Result<()> + Send>;
+pub type Detach = Box<dyn Fn() -> Result<()> + Send>;
 
 const METADATA: &str = "/metadata";
 const DATA: &str = "/data";
@@ -113,7 +113,7 @@ impl Installer {
         let shared = Arc::new(Shared::default());
         let theirs = shared.clone();
         let worker = Worker::start("installer", move |events| {
-            let mut ctx = Context { events, commands: command_rx, shared: theirs, detach: Some(detach), options, origin };
+            let mut ctx = Context { events, commands: command_rx, shared: theirs, detach, detached: false, options, origin };
             let outcome = work(&mut ctx);
             let _ = kmsg(&format!("install: {outcome:?}"));
             ctx.send(Event::Finished(outcome));
@@ -184,7 +184,8 @@ struct Context {
     events: Teller<Event>,
     commands: Receiver<Command>,
     shared: Arc<Shared>,
-    detach: Option<Detach>,
+    detach: Detach,
+    detached: bool,
     options: Options,
     origin: Origin,
 }
@@ -433,7 +434,8 @@ fn install<S>(ctx: &mut Context, mount: &Mount<S>, size: u64, file_name: Option<
     let file = File::open(fuse::PACKAGE).context("open the package")?;
     let package = package::identify(BufReader::with_capacity(1 << 16, file))?;
     let _ = kmsg(&format!("install: {}", describe(&package)));
-    match package {
+    let remount = matches!(package, Package::Script | Package::Image(_));
+    let result = match package {
         Package::Update(update) => update_system(ctx, mount, &update),
         // The system asks for packages that install themselves, as Android's
         // own recovery takes nothing else; an image needs someone to say
@@ -446,7 +448,20 @@ fn install<S>(ctx: &mut Context, mount: &Mount<S>, size: u64, file_name: Option<
         Package::Script => run_script(ctx, size),
         Package::System(contents) => install_system(ctx, &contents),
         Package::Unknown => Ok(Done::Decided(Outcome::Refused(Refusal::Unknown))),
+    };
+    if remount && ctx.detached {
+        // Rescue may serve another package in the same installer.
+        ctx.detached = false;
+        let restore = || -> Result<()> {
+            let slot = skyward_vab::current_slot()?.context("missing current slot")?;
+            skyward_vab::mount_partitions(slot)?;
+            Ok(())
+        };
+        if let Err(e) = restore() {
+            let _ = kmsg(&format!("install: could not remount installed partitions: {e:#}"));
+        }
     }
+    result
 }
 
 /// Install the system in the package beside the installed one, once the
@@ -545,10 +560,11 @@ fn installed_boot_set() -> Result<()> {
 /// Move off the installed system before the first write, where nothing has
 /// yet: rescue may install one package after another.
 fn detach_once(ctx: &mut Context) -> Result<()> {
-    match ctx.detach.take() {
-        Some(detach) => detach().context("move off the installed system"),
-        None => Ok(()),
+    if !ctx.detached {
+        (ctx.detach)().context("move off the installed system")?;
+        ctx.detached = true;
     }
+    Ok(())
 }
 
 fn describe(package: &Package) -> String {
@@ -577,6 +593,11 @@ fn update_system<S>(ctx: &mut Context, mount: &Mount<S>, update: &Update) -> Res
     // The screen may have left the page before it heard the package came.
     if ctx.shared.cancelled() {
         return Ok(Done::Decided(Outcome::Cancelled));
+    }
+    if let Some(snaps) = skyward_vab::snapshots::Snapshots::lock(false)? {
+        if snaps.awaiting_file_cleanup()? {
+            return Ok(Done::Decided(Outcome::Refused(Refusal::AwaitingCleanup)));
+        }
     }
     let version = update.version().map(str::to_string);
     let wipe = update.wipes();
@@ -697,6 +718,12 @@ fn apply<S>(ctx: &Context, mount: &Mount<S>, update: &Update) -> Result<i32> {
     let (status_read, status_write) = pipe()?;
     let status_fd = status_write.as_raw_fd();
     let mut command = std::process::Command::new(ota::PROGRAM);
+    let cfg = skyward_config::DeviceConfig::load(Path::new("/").join(skyward_config::ramdisk::CONFIG))?;
+    if cfg.stock.is_some_and(|s| s.wait_for_cow_nodes) {
+        const LIB: &str = "/skyward/run/libskyward_cow_node.so";
+        std::fs::write(LIB, include_bytes!(concat!(env!("OUT_DIR"), "/libskyward_cow_node.so")))?;
+        command.env("LD_PRELOAD", LIB);
+    }
     command
         .args(ota::arguments(fuse::PACKAGE, update, status_fd))
         .stdin(Stdio::null())
@@ -877,24 +904,14 @@ fn write_image<R: Read + io::Seek>(ctx: &Context, file: &mut R, layout: &Layout,
 /// after.
 fn write_unmounted<R: Read + io::Seek>(ctx: &Context, file: &mut R, layout: &Layout, devices: &[PathBuf]) -> Result<()> {
     let mut released = Vec::new();
-    let mut unmarked = Vec::new();
     let readied = (|| -> Result<()> {
         for device in devices {
             let mounts = skyward_block::mount::release(device).with_context(|| format!("take {} off its mount points", device.display()))?;
             released.push((device, mounts));
-            if skyward_block::read_only(device)? {
-                skyward_block::set_read_only(device, false)?;
-                unmarked.push(device);
-            }
         }
         Ok(())
     })();
-    let ended = readied.and_then(|()| write_image(ctx, file, layout, devices, true));
-    for device in unmarked {
-        if let Err(e) = skyward_block::set_read_only(device, true) {
-            let _ = kmsg(&format!("install: {} is left writable: {e:#}", device.display()));
-        }
-    }
+    let ended = readied.and_then(|()| image::with_writable(devices, || write_image(ctx, file, layout, devices, true)));
     for (device, mounts) in released.iter().filter(|(_, mounts)| !mounts.is_empty()) {
         match skyward_block::mount::restore(device, mounts) {
             Ok(()) => {

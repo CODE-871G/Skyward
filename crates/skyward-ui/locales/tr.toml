@@ -586,6 +586,10 @@ wipe = "Verileri temizle"
 relabel = "SELinux bağlamlarını düzelt"
 filesystems = "Dosya sistemleri"
 
+[tablet]
+my_device = "Cihazım"
+busy = "Önce bu işlemi bitirin veya geri dönün"
+
 [home]
 tap_to_see_why = "Nedenini görmek için dokunun"
 no_second_system = "İkinci sistem yok"
@@ -611,6 +615,8 @@ both_slots = "Yeni sürüm, bir sonraki açılışta kullanılacak slotun recove
 reboot_to_use = "Güncellemeden sonra yeni sürümü kullanmak için kurtarma moduna yeniden başlatın."
 
 [settings]
+orientation = "Ekran yönü"
+auto_rotate = "Otomatik döndür"
 light_mode = "Açık mod"
 dark_mode = "Koyu mod"
 brightness = "Parlaklık"
@@ -637,6 +643,9 @@ edl_note = "Qualcomm acil indirme modu"
 power_off = "Kapat"
 
 [specs]
+typical_capacity = "Pil kapasitesi (tipik)"
+gauge_capacity = "Tasarım kapasitesi (ölçer)"
+full_charge_capacity = "Tam şarj kapasitesi"
 model = "Model"
 processor = "İşlemci"
 ram = "RAM"

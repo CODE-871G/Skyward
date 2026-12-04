@@ -326,13 +326,18 @@ pub fn detect<R: Read + Seek>(file: &mut R, head: &[u8]) -> Result<ImageKind> {
     if head.get(GEOMETRY).is_some_and(skyward_lp::is_geometry) {
         return Ok(ImageKind::Super);
     }
+    Ok(filesystem(head).map_or(ImageKind::Other, ImageKind::Filesystem))
+}
+
+/// The filesystem named by the superblock at the start of an image or block device.
+pub fn filesystem(head: &[u8]) -> Option<Filesystem> {
     let holds = |(at, magic): (usize, &[u8])| head.get(at..at + magic.len()) == Some(magic);
     for (magic, filesystem) in [(EROFS_MAGIC, Filesystem::Erofs), (F2FS_MAGIC, Filesystem::F2fs), (EXT4_MAGIC, Filesystem::Ext4)] {
         if holds(magic) {
-            return Ok(ImageKind::Filesystem(filesystem));
+            return Some(filesystem);
         }
     }
-    Ok(ImageKind::Other)
+    None
 }
 
 /// Whether a packed ramdisk is a recovery's, by the names in its archive.
@@ -515,7 +520,32 @@ pub fn check_super<R: Read + Seek>(image: &mut R, size: u64) -> Result<()> {
 /// fastboot does. `progress` hears the bytes written and read back so far,
 /// of all.
 pub fn flash<R: Read + Seek>(image: &mut R, len: u64, devices: &[PathBuf], progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
-    write(image, &Layout::whole(len), devices, true, progress)
+    with_writable(devices, || write(image, &Layout::whole(len), devices, true, progress))
+}
+
+/// The stock updater can leave target partitions read-only after verifying them.
+/// Restore their original flags even if preparing or writing a later device fails.
+pub(crate) fn with_writable<T>(devices: &[PathBuf], work: impl FnOnce() -> Result<T>) -> Result<T> {
+    use std::os::unix::fs::FileTypeExt;
+    let mut marked = Vec::new();
+    let mut result = (|| {
+        for device in devices {
+            if std::fs::metadata(device)?.file_type().is_block_device() && skyward_block::read_only(device)? {
+                skyward_block::set_read_only(device, false)?;
+                marked.push(device);
+            }
+        }
+        work()
+    })();
+    for device in marked {
+        if let Err(e) = skyward_block::set_read_only(device, true) {
+            result = Err(match result {
+                Err(write) => write.context(format!("also failed to restore {} read-only: {e:#}", device.display())),
+                Ok(_) => e,
+            });
+        }
+    }
+    result
 }
 
 /// Write what `layout` lays out of the file `image` to all of `devices`
@@ -671,6 +701,29 @@ pub(crate) mod samples {
 mod tests {
     use super::samples::{archive, boot_image, lz4_legacy, recovery, skyward_for};
     use super::*;
+
+    #[cfg(target_os = "android")]
+    #[test]
+    fn restores_the_block_read_only_flag_after_success_and_failure() {
+        use std::process::Command;
+        let dir = tempfile::tempdir().unwrap();
+        let backing = dir.path().join("recovery-test.img");
+        std::fs::File::create(&backing).unwrap().set_len(65536).unwrap();
+        let attach = Command::new("/system/bin/losetup").args(["-f", "--show"]).arg(&backing).output().unwrap();
+        assert!(attach.status.success());
+        let node = PathBuf::from(String::from_utf8(attach.stdout).unwrap().trim());
+        skyward_block::set_read_only(&node, true).unwrap();
+        for success in [false, true] {
+            let result = with_writable(std::slice::from_ref(&node), || {
+                ensure!(!skyward_block::read_only(&node)?);
+                ensure!(success, "test write failed");
+                Ok(())
+            });
+            assert_eq!(result.is_ok(), success);
+            assert!(skyward_block::read_only(&node).unwrap());
+        }
+        assert!(Command::new("/system/bin/losetup").arg("-d").arg(node).status().unwrap().success());
+    }
     use abootimg_oxide::binrw::BinWrite;
     use abootimg_oxide::VendorHeaderV4;
 

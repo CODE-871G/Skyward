@@ -69,7 +69,15 @@ fn bytes(p: &Partition) -> u64 {
 /// Map partition `p` from super read-only with device-mapper and mount it
 /// over its point. A device that does not mount is removed again.
 fn map_and_mount(p: &Partition, devices: &[(u32, u32)], slot: Slot) -> Result<Mounted> {
-    let device = dm::create(&p.name, &targets(p, devices), true)?;
+    let expected = targets(p, devices);
+    let existing = dm::status(&p.name)?;
+    let device = if let Some((_, minor)) = existing {
+        ensure!(dm::readonly(&p.name)? && dm::matches_table(&dm::table(&p.name)?, &expected),
+                "{} is already mapped with a different table or access mode", p.name);
+        PathBuf::from(format!("/dev/block/dm-{minor}"))
+    } else {
+        dm::create(&p.name, &expected, true)?
+    };
     let mount_point = mount_point(base(p, slot));
     let mounted = (|| -> Result<String> {
         fs::create_dir_all(&mount_point).with_context(|| format!("create {}", mount_point.display()))?;
@@ -77,6 +85,7 @@ fn map_and_mount(p: &Partition, devices: &[(u32, u32)], slot: Slot) -> Result<Mo
     })();
     match mounted {
         Ok(filesystem) => Ok(Mounted { partition: p.name.clone(), device, mount_point, filesystem }),
+        Err(e) if existing.is_some() => Err(e),
         Err(e) => Err(match dm::remove(&p.name) {
             Ok(()) => e,
             Err(r) => e.context(format!("removing {} afterwards failed too: {r:#}", p.name)),
@@ -105,6 +114,15 @@ fn ensure_no_snapshot() -> Result<()> {
     Ok(())
 }
 
+/// Make the on-disk update state visible before checking a snapshot guard.
+pub fn mount_metadata() -> Result<()> {
+    let metadata = Path::new(METADATA);
+    if !mount::is_mount_point(metadata)? {
+        mount::mount_ro(&Path::new(BY_NAME).join("metadata"), metadata)?;
+    }
+    Ok(())
+}
+
 /// Mount /metadata, then map the slot's logical partitions from super and
 /// mount them, all read-only. Where an update went to the slot and is not
 /// merged yet, each partition it has a snapshot of is mapped through that
@@ -112,10 +130,15 @@ fn ensure_no_snapshot() -> Result<()> {
 /// merge is under way. A partition an earlier run of the recovery service
 /// mounted, and that still shows, is taken as it is.
 pub fn mount_partitions(slot: Slot) -> Result<Mounts> {
-    let metadata = Path::new(METADATA);
-    if !mount::is_mount_point(metadata)? {
-        mount::mount_ro(&Path::new(BY_NAME).join("metadata"), metadata)?;
-    }
+    mount_partitions_with(slot, |_, e| Err(e))
+}
+
+/// For startup, a partition with no mountable filesystem need not prevent
+/// other partitions from supplying drivers and HALs. The caller decides
+/// whether to continue after a partition-local error. Metadata and global
+/// snapshot errors still abort before any partition is mounted.
+pub fn mount_partitions_with(slot: Slot, on_error: impl FnMut(&str, anyhow::Error) -> Result<()>) -> Result<Mounts> {
+    mount_metadata()?;
     let super_dev = super_device();
     let md = skyward_lp::read(&super_dev, slot.number())?;
     let devices = block_devices(&md, &super_dev)?;
@@ -126,19 +149,32 @@ pub fn mount_partitions(slot: Slot) -> Result<Mounts> {
     };
 
     let shown = mounted_partitions(slot)?;
-    let mut mounts = Mounts { partitions: Vec::new(), damaged: md.damaged.clone() };
-    for p in slot_partitions(&md, slot) {
+    let mount = |p: &Partition| {
         if let Some(m) = shown.iter().find(|m| m.partition == p.name) {
-            mounts.partitions.push(m.clone());
-            continue;
+            return Ok(m.clone());
         }
-        let mounted = match through.map(|s| Ok::<_, anyhow::Error>((s, s.live(p)?))).transpose()? {
-            Some((s, Some(status))) => mount_snapshot(s, &md, &devices, p, &status, slot)?,
-            _ => map_and_mount(p, &devices, slot)?,
-        };
-        mounts.partitions.push(mounted);
+        match through.map(|s| Ok::<_, anyhow::Error>((s, s.live(p)?))).transpose()? {
+            Some((s, Some(status))) => mount_snapshot(s, &md, &devices, p, &status, slot),
+            _ => map_and_mount(p, &devices, slot),
+        }
+    };
+    let partitions = mount_each(slot_partitions(&md, slot), mount, on_error)?;
+    Ok(Mounts { partitions, damaged: md.damaged })
+}
+
+fn mount_each<'a>(
+    partitions: impl IntoIterator<Item = &'a Partition>,
+    mut mount: impl FnMut(&Partition) -> Result<Mounted>,
+    mut on_error: impl FnMut(&str, anyhow::Error) -> Result<()>,
+) -> Result<Vec<Mounted>> {
+    let mut mounted = Vec::new();
+    for p in partitions {
+        match mount(p) {
+            Ok(m) => mounted.push(m),
+            Err(e) => on_error(&p.name, e)?,
+        }
     }
-    Ok(mounts)
+    Ok(mounted)
 }
 
 /// Start merging the update into `slot`, the slot it went to and the phone
@@ -470,13 +506,29 @@ pub fn mounted_partitions(slot: Slot) -> Result<Vec<Mounted>> {
 /// whose mount point is in `busy` still has files in use; it only leaves
 /// the tree, and those files and its device stay until let go. /metadata
 /// stays mounted for the update.
-pub fn release_partitions(slot: Slot, busy: &[PathBuf]) -> Result<()> {
-    for m in mounted_partitions(slot)?.into_iter().rev() {
+pub fn release_partitions(mounted: &[Mounted], busy: &[PathBuf]) -> Result<()> {
+    for m in mounted.iter().rev() {
+        let device = devnum(&m.device)?;
+        ensure!(dm::status(&m.partition)? == Some(device)
+                && mount::visible(&m.mount_point)?.is_some_and(|v| v.device == device),
+                "{} changed before releasing {}", m.partition, m.mount_point.display());
         if busy.contains(&m.mount_point) {
             mount::umount_detach_over(&m.mount_point)?;
         } else {
             mount::umount_over(&m.mount_point)?;
-            snapshots::unmap_snapshot(&m.partition)?;
+            if let Err(e) = snapshots::unmap_snapshot(&m.partition) {
+                // A block fd can keep the mapper busy after umount succeeds.
+                // Restore the original visible mapping so a retry rechecks it.
+                let restore = (|| -> Result<()> {
+                    ensure!(dm::status(&m.partition)? == Some(device), "{} no longer names the original device", m.partition);
+                    mount::mount_ro_over(&m.device, &m.mount_point)?;
+                    Ok(())
+                })();
+                return Err(match restore {
+                    Ok(()) => e,
+                    Err(r) => e.context(format!("restoring {} read-only after unmap failure also failed: {r:#}", m.partition)),
+                });
+            }
         }
     }
     Ok(())
@@ -529,6 +581,46 @@ mod tests {
         let mut file = fs::OpenOptions::new().write(true).open(device).unwrap();
         file.write_all(data).unwrap();
         file.sync_all().unwrap();
+    }
+
+    #[test]
+    fn raw_partition_at_startup_leaves_the_following_filesystem_usable() {
+        let slot = current_slot().unwrap().expect("an A/B phone");
+        let super_dev = super_device();
+        let md = skyward_lp::read(&super_dev, slot.number()).unwrap();
+        let devices = block_devices(&md, &super_dev).unwrap();
+        let scratch = format!("skyward_qa_{}", std::process::id());
+        let mut good = md.partition(&format!("vendor_dlkm{}", slot.suffix())).unwrap().clone();
+        good.name = format!("{scratch}_fs{}", slot.suffix());
+        // A read-only view of super's header contains no mountable filesystem.
+        let raw = Partition {
+            name: format!("{scratch}_raw{}", slot.suffix()), attributes: 0, group: good.group,
+            extents: vec![Extent::Linear { device: 0, sector: 0, sectors: 2048 }],
+        };
+        for p in [&raw, &good] {
+            assert!(dm::status(&p.name).unwrap().is_none() && !mount_point(base(p, slot)).exists());
+        }
+        let mount = |p: &Partition| map_and_mount(p, &devices, slot);
+        let strict = mount_each([&raw, &good], mount, |_, e| Err(e));
+        let mut skipped = Vec::new();
+        let boot = mount_each([&raw, &good], mount, |name, e| {
+            skipped.push((name.to_string(), format!("{e:#}")));
+            Ok(())
+        });
+        let released = dm::status(&raw.name).unwrap().is_none();
+        for p in [&good, &raw] {
+            let point = mount_point(base(p, slot));
+            unmap(&p.name, &point).unwrap();
+            fs::remove_dir(point).unwrap();
+        }
+        assert!(strict.is_err());
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].0, raw.name);
+        assert!(skipped[0].1.contains("holds none of"), "{}", skipped[0].1);
+        assert!(released);
+        let mounted = boot.unwrap();
+        assert_eq!(mounted.len(), 1);
+        assert_eq!(mounted[0].partition, good.name);
     }
 
     /// A copy of the phone's own super, its metadata alone, in a file as

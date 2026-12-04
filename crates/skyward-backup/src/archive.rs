@@ -702,6 +702,23 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
+    #[test]
+    fn binary_android_xattr_and_following_key_root_survive_the_archive() {
+        let digest = b"\0\n=\xffabc";
+        let mut builder = Builder::new(Vec::new());
+        builder.append_pax_extensions([("SCHILY.xattr.security.sehash", digest.as_slice()), (KEY_ROOT, b"1")]).unwrap();
+        let mut header = Header::new_gnu();
+        header.set_size(0);
+        header.set_entry_type(EntryType::Directory);
+        builder.append_data(&mut header, "app-ephemeral", io::empty()).unwrap();
+        let bytes = builder.into_inner().unwrap();
+        let mut archive = Archive::new(bytes.as_slice());
+        let mut entry = archive.entries().unwrap().next().unwrap().unwrap();
+        let held = records(&mut entry).unwrap();
+        assert_eq!(held.xattrs, [("security.sehash".into(), digest.to_vec())]);
+        assert!(held.key_root);
+    }
+
     fn scratch(test: &str) -> PathBuf {
         let at = std::env::temp_dir().join(format!("skyward-archive-{test}-{}", std::process::id()));
         if at.exists() {

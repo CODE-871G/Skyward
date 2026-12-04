@@ -29,7 +29,8 @@ impl App {
             return;
         }
         self.end_turn();
-        let Some(view) = self.shown.take() else { return };
+        let Some(view) = self.shown.take() else { return;
+        };
         let mut left = self.backdrop.take().unwrap_or_else(|| Canvas::new(self.w, self.h));
         // The `<` comes up with the finger, before its page goes.
         let view = View { pressing: None, ..view };
@@ -74,16 +75,74 @@ impl App {
         self.dirty = true;
     }
 
+    /// Back and the tablet sidebar use the same completion and cleanup rules.
+    pub(super) fn leave_job(&mut self, now: u64) -> bool {
+        let l = self.state.lang;
+        match self.screen() {
+            Screen::FileJob => {
+                if self.state.job.as_ref().is_some_and(|j| j.outcome.is_none()) {
+                    self.say(l.pick(WAIT_OR_STOP), now);
+                    return false;
+                }
+                self.state.job = None;
+            }
+            Screen::Relabel => {
+                if self.state.relabel.as_ref().is_some_and(|j| j.outcome.is_none()) {
+                    self.say(l.pick(WAIT_OR_STOP), now);
+                    return false;
+                }
+                self.state.relabel = None;
+            }
+            // Work on a partition cannot be stopped halfway. Done, the
+            // partition may hold another filesystem, and what is to be done
+            // to it is chosen afresh.
+            Screen::PartWork => {
+                if self.state.part_work.as_ref().is_some_and(|w| w.outcome.is_none()) {
+                    self.say(l.pick(texts::toast::back::WAIT), now);
+                    return false;
+                }
+                self.state.part_work = None;
+                self.state.fs_action = FsAction::Repair;
+            }
+            // The page stays while Skyward is updated: once downloaded, the
+            // build is written at once, which nothing may cut short.
+            Screen::SkywardUpdate => match self.state.skyward_job.as_ref().filter(|j| j.outcome.is_none()).map(|j| j.stage) {
+                Some(Some(SkywardStage::Write { .. })) => {
+                    self.say(l.pick(texts::toast::back::WRITING), now);
+                    return false;
+                }
+                Some(_) => {
+                    self.say(l.pick(WAIT_OR_STOP), now);
+                    return false;
+                }
+                None => {}
+            },
+            // A restore that has begun writing cannot be stopped.
+            Screen::BackupJob => {
+                let job = self.state.backup_job.as_ref().expect("the backup page shows work");
+                if job.outcome.is_none() {
+                    let writing = job.restore && job.at.is_some_and(|a| !a.checking);
+                    let said = if writing { texts::toast::back::RESTORING } else { WAIT_OR_STOP };
+                    self.say(l.pick(said), now);
+                    return false;
+                }
+                self.state.backup_job = None;
+            }
+            _ => {}
+        }
+        true
+    }
+
     /// Go back a page. Leaving the installing page stops what can be
     /// stopped; while a package is being read or written, the page stays.
     /// In the file manager, back climbs a folder until it reaches the root,
     /// and in a place, until it reaches the place's top.
     pub(super) fn back(&mut self, now: u64) -> Vec<Effect> {
         let (l, mut fx) = (self.state.lang, Vec::new());
-        if self.stack.len() <= 1 {
+        if !self.can_go_back() || !self.leave_job(now) {
             return fx;
         }
-        let morph = self.screen() == Screen::Search && self.stack[self.stack.len() - 2].0 == Screen::Home;
+        let morph = !self.tablet_mode && self.screen() == Screen::Search && self.stack[self.stack.len() - 2].0 == Screen::Home;
         if morph {
             self.start_morph(false, now);
         }
@@ -148,58 +207,9 @@ impl App {
                 self.state.adding = None;
                 self.state.password.clear();
             }
-            Screen::FileJob => {
-                if self.state.job.as_ref().is_some_and(|j| j.outcome.is_none()) {
-                    self.say(l.pick(WAIT_OR_STOP), now);
-                    return fx;
-                }
-                self.state.job = None;
-            }
-            Screen::Relabel => {
-                if self.state.relabel.as_ref().is_some_and(|j| j.outcome.is_none()) {
-                    self.say(l.pick(WAIT_OR_STOP), now);
-                    return fx;
-                }
-                self.state.relabel = None;
-            }
-            // Work on a partition cannot be stopped halfway. Done, the
-            // partition may hold another filesystem, and what is to be done
-            // to it is chosen afresh.
-            Screen::PartWork => {
-                if self.state.part_work.as_ref().is_some_and(|w| w.outcome.is_none()) {
-                    self.say(l.pick(texts::toast::back::WAIT), now);
-                    return fx;
-                }
-                self.state.part_work = None;
-                self.state.fs_action = FsAction::Repair;
-            }
             Screen::RestoreBackup => {
                 self.state.restore = None;
                 self.state.asking_delete = false;
-            }
-            // The page stays while Skyward is updated: once downloaded, the
-            // build is written at once, which nothing may cut short.
-            Screen::SkywardUpdate => match self.state.skyward_job.as_ref().filter(|j| j.outcome.is_none()).map(|j| j.stage) {
-                Some(Some(SkywardStage::Write { .. })) => {
-                    self.say(l.pick(texts::toast::back::WRITING), now);
-                    return fx;
-                }
-                Some(_) => {
-                    self.say(l.pick(WAIT_OR_STOP), now);
-                    return fx;
-                }
-                None => {}
-            },
-            // A restore that has begun writing cannot be stopped.
-            Screen::BackupJob => {
-                let job = self.state.backup_job.as_ref().expect("the backup page shows work");
-                if job.outcome.is_none() {
-                    let writing = job.restore && job.at.is_some_and(|a| !a.checking);
-                    let said = if writing { texts::toast::back::RESTORING } else { WAIT_OR_STOP };
-                    self.say(l.pick(said), now);
-                    return fx;
-                }
-                self.state.backup_job = None;
             }
             _ => {}
         }
@@ -290,7 +300,9 @@ impl App {
             Screen::Systems => vec![Effect::ReadSystems],
             Screen::Restore => vec![self.find_backups()],
             Screen::Files => vec![Effect::ReadDir(self.state.files.path.clone())],
-            Screen::Choose(place) if self.state.place_open(place) => vec![Effect::ReadPlace(place, self.state.folder(s).path.clone())],
+            Screen::Choose(place) if self.state.place_open(place) => {
+                vec![Effect::ReadPlace(place, self.state.folder(s).path.clone())]
+            }
             Screen::Search => {
                 self.state.search.clear();
                 self.state.layer = Layer::Letters;
@@ -321,7 +333,9 @@ impl App {
                 self.state.skyward_check = SkywardCheck::Asking;
                 vec![Effect::CheckSkyward]
             }
-            Screen::Wlan if self.state.wlan.as_ref().is_some_and(|w| w.power == Power::On) => vec![Effect::ScanWlan],
+            Screen::Wlan if self.state.wlan.as_ref().is_some_and(|w| w.power == Power::On) => {
+                vec![Effect::ScanWlan]
+            }
             _ => Vec::new(),
         }
     }

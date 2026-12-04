@@ -15,5 +15,6 @@ lz4_flex = "0.14.0"
 serde = { workspace = true }
 sha2 = "0.10.9"
 skyward-files = { path = "../skyward-files" }
-tar = "0.4.46"
+# Length-framed PAX records preserve binary Android xattrs in existing backups.
+tar = { git = "https://github.com/composefs/tar-rs", rev = "38451cc19418dac850e46e9dc6fac0fae1247940" }
 toml = { workspace = true }

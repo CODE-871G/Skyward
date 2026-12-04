@@ -226,6 +226,8 @@ pub enum Refusal {
     /// An earlier update is still in flight; writing over it would break
     /// it.
     Pending(SnapshotState),
+    /// Android still has to remove a merged update's file-backed snapshots.
+    AwaitingCleanup,
     /// The computer's adb is too old to send a package a block at a time.
     OldHost,
     /// A zip with an install script that has no signature of the whole of

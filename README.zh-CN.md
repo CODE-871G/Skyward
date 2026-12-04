@@ -88,6 +88,7 @@ Skyward 是使用 Rust 编写的 recovery，从零开始编写。
 
 | 机型 | 代号 | 测试的系统版本 |
 | --- | --- | --- |
+| 小米平板 6S Pro 12.4 | `sheng` | OS3.0.306.0.WNXCNXM（Android 16） |
 | 小米 17 Ultra | `nezha` | OS4.0.4.0.XPACNXM（Android 17） |
 | 小米 13 Ultra | `ishtar` | OS3.0.308.0.WMACNXM（Android 16） |
 | REDMI K60 Pro | `socrates` | OS4.0.0.24.XMKCNXM（Android 17） |
@@ -120,7 +121,27 @@ Skyward 是使用 Rust 编写的 recovery，从零开始编写。
 
 ## 安装 Skyward
 
-Skyward 需要已解锁的 bootloader。从 [Releases](https://github.com/kirklin/skyward/releases) 下载对应机型的 zip，每个文件都标有机型和代号，例如 Xiaomi 17 Ultra (nezha)。使用 `SHA256SUMS` 核对并解压之后，在手机处于 fastboot 模式的时候，把其中的镜像刷入当前运行槽位的 recovery 分区：
+Skyward 需要已解锁的 bootloader。
+
+### 小米平板 6S Pro（sheng）
+
+在[发布页](https://github.com/CODE-871G/Skyward/releases/tag/v0.5.0)下载 **Xiaomi Pad 6S Pro (sheng)**，并核对页面给出的 ZIP 文件 SHA-256。以下示例适用于上表中的国行固件和 A 槽。在 Bootloader 的 fastboot 模式下，先确认机型为 `sheng`、当前槽为 `a`，再刷入镜像。
+
+```sh
+fastboot getvar product
+fastboot getvar current-slot
+unzip skyward-v0.5.0-sheng-OS3.0.306.0.WNXCNXM.zip
+fastboot flash recovery_a skyward-v0.5.0-sheng-OS3.0.306.0.WNXCNXM.img
+fastboot reboot recovery
+```
+
+平板需要从已安装的固件读取触控固件和存储挂载配置。实测通过 USB 安装官方 OTA 并直接写入目标槽后，旧槽的 Recovery 无法打开 `data`，重启到该槽的 Recovery 后也曾出现触控失效。切回固件完整的 A 槽后，触控恢复。本机的 EDL 重启入口已禁用。
+
+平板版本从本仓库的发布页下载。Recovery 内的「Skyward 更新」查询的是上游仓库。
+
+### 其他机型
+
+从[上游发布页](https://github.com/kirklin/skyward/releases)下载对应机型的 zip，每个文件都标有机型和代号，例如 Xiaomi 17 Ultra (nezha)。使用 `SHA256SUMS` 核对并解压之后，在手机处于 fastboot 模式的时候，把其中的镜像刷入当前运行槽位的 recovery 分区：
 
 ```sh
 unzip skyward-v0.5.0-nezha-OS4.0.4.0.XPACNXM.zip
@@ -165,6 +186,8 @@ cargo build --release -p skyward-pack
 ```sh
 RUSTFLAGS="-C target-feature=+crt-static" cargo ndk -t arm64-v8a --platform 30 build --release -p skyward-system-init --target-dir target/system-init
 ```
+
+构建平板镜像时，下面两条打包命令的配置文件都使用 `devices/sheng.toml`，原厂镜像路径使用 `target/stock/sheng/recovery.img`。
 
 打包工具从小米服务器上这个版本的完整更新包中取出原厂 recovery 分区，只读取这个分区所在的部分，并且按照设备配置文件核对 SHA-256：
 

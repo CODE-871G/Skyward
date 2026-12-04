@@ -29,12 +29,12 @@ use std::path::Path;
 
 // The colours the stock Settings fills its icons' tiles with, the same in
 // light and dark mode.
-const BLUE: Rgba = Rgba::rgb(0x34, 0x82, 0xff);
-const GREEN: Rgba = Rgba::rgb(0x1d, 0xcd, 0x3a);
-const PURPLE: Rgba = Rgba::rgb(0x77, 0x67, 0xf9);
-const SLATE: Rgba = Rgba::rgb(0x8c, 0x9d, 0xb0);
-const ORANGE: Rgba = Rgba::rgb(0xff, 0x69, 0x00);
-const RED: Rgba = Rgba::rgb(0xfa, 0x38, 0x2e);
+pub(crate) const BLUE: Rgba = Rgba::rgb(0x34, 0x82, 0xff);
+pub(crate) const GREEN: Rgba = Rgba::rgb(0x1d, 0xcd, 0x3a);
+pub(crate) const PURPLE: Rgba = Rgba::rgb(0x77, 0x67, 0xf9);
+pub(crate) const SLATE: Rgba = Rgba::rgb(0x8c, 0x9d, 0xb0);
+pub(crate) const ORANGE: Rgba = Rgba::rgb(0xff, 0x69, 0x00);
+pub(crate) const RED: Rgba = Rgba::rgb(0xfa, 0x38, 0x2e);
 
 /// What every page draws from: style, typefaces, the device readings, and
 /// what the pages hold, from the choices made on them to where the data
@@ -342,14 +342,35 @@ pub fn settings(cx: &Ctx) -> Frame {
     if let Some(r) = slider.below {
         out.push(Hit { rect: r, action: Action::Open(Screen::ScreenOff) });
     }
-    y = widgets::section(&mut c, t, f, slider.bottom, l.pick(texts::settings::VIBRATION));
-    let below = Row::new(l.pick(texts::settings::TOUCH_VIBRATION)).trail(Trail::Switch(s.vibrate));
-    let vibration = widgets::slider_card(&mut c, t, f, y, Caption::Vibrate, l.pick(texts::settings::VIBRATION_INTENSITY), s.vibration, Some(below));
-    out.push(Hit { rect: vibration.track, action: Action::Slider(Slider::Vibration) });
-    if let Some(r) = vibration.below {
-        out.push(Hit { rect: r, action: Action::Toggle(Switch::Vibrate) });
+    y = slider.bottom;
+    if s.tablet {
+        y = widgets::section(&mut c, t, f, y, l.pick(texts::settings::ORIENTATION));
+        let rotation = widgets::list(&mut c, t, f, y, &[
+            Row::new(l.pick(texts::settings::AUTO_ROTATE)).trail(Trail::Switch(s.auto_rotate)),
+        ]);
+        out.extend(hits(&rotation.rows, &[Action::Toggle(Switch::AutoRotate)]));
+        y = rotation.bottom;
     }
-    y = widgets::section(&mut c, t, f, vibration.bottom, l.pick(texts::settings::GENERAL));
+    if s.supports_vibration {
+        y = widgets::section(&mut c, t, f, y, l.pick(texts::settings::VIBRATION));
+        let below = Row::new(l.pick(texts::settings::TOUCH_VIBRATION)).trail(Trail::Switch(s.vibrate));
+        let vibration = widgets::slider_card(
+            &mut c,
+            t,
+            f,
+            y,
+            Caption::Vibrate,
+            l.pick(texts::settings::VIBRATION_INTENSITY),
+            s.vibration,
+            Some(below),
+        );
+        out.push(Hit { rect: vibration.track, action: Action::Slider(Slider::Vibration) });
+        if let Some(r) = vibration.below {
+            out.push(Hit { rect: r, action: Action::Toggle(Switch::Vibrate) });
+        }
+        y = vibration.bottom;
+    }
+    y = widgets::section(&mut c, t, f, y, l.pick(texts::settings::GENERAL));
     let general = widgets::list(&mut c, t, f, y, &[
         Row::new(l.pick(texts::page::LANGUAGE)).icon(BLUE, Icon::Globe).trail(Trail::Value(l.name())),
         Row::new(l.pick(texts::page::TIME_ZONE)).icon(ORANGE, Icon::Clock).trail(Trail::Value(s.zone_name())),
@@ -489,6 +510,10 @@ pub fn about(cx: &Ctx) -> Frame {
     Frame { header: false, hero: Some(art), ..Frame::new(t, canvas, out, cx.state.lang.pick(texts::page::ABOUT), summary_top) }
 }
 
+fn battery_capacity(i: &DeviceInfo) -> Option<u64> {
+    i.battery_capacity_mah.map(|v| u64::from(v) * 1000).or_else(|| i.battery.as_ref().and_then(|b| b.design))
+}
+
 /// The phone's processor by its marketing name in `l`, from the phone's
 /// settings, or else by its cores.
 fn soc(l: Lang, i: &DeviceInfo) -> Option<&str> {
@@ -519,8 +544,8 @@ fn about_cards(cx: &Ctx, c: &mut Canvas) -> (Vec<Hit>, f32, f32) {
 
     let processor = soc(l, i).map_or_else(|| fmt::cpu(l, &i.cpu), str::to_string);
     let mut specs = vec![(l.pick(texts::specs::PROCESSOR), processor), (l.pick(texts::specs::RAM), fmt::ram(i.ram_kib))];
-    if let Some(design) = i.battery.as_ref().and_then(|b| b.design) {
-        specs.push((l.pick(texts::specs::BATTERY_CAPACITY), fmt::mah(design)));
+    if let Some(capacity) = battery_capacity(i) {
+        specs.push((l.pick(if i.battery_capacity_mah.is_some() { texts::specs::TYPICAL_CAPACITY } else { texts::specs::BATTERY_CAPACITY }), fmt::mah(capacity)));
     }
     if let Some(d) = i.screen {
         specs.push((l.pick(texts::specs::SCREEN_SIZE), fmt::inches(d)));
@@ -544,8 +569,12 @@ pub fn specs(cx: &Ctx) -> Frame {
     let top = t.m.dp(188.0);
 
     let mut grid = vec![Spec { icon: Outline::Phone, label: l.pick(texts::specs::MODEL), value: fmt::model_lines(&i.model) }];
-    if let Some(design) = i.battery.as_ref().and_then(|b| b.design) {
-        grid.push(Spec { icon: Outline::Battery, label: l.pick(texts::specs::BATTERY_CAPACITY), value: fmt::mah(design) });
+    if let Some(capacity) = battery_capacity(i) {
+        grid.push(Spec {
+            icon: Outline::Battery,
+            label: l.pick(if i.battery_capacity_mah.is_some() { texts::specs::TYPICAL_CAPACITY } else { texts::specs::BATTERY_CAPACITY }),
+            value: fmt::mah(capacity),
+        });
     }
     let cpu = match soc(l, i) {
         Some(soc) => format!("{soc}\n{}", fmt::cpu(l, &i.cpu)),
@@ -591,6 +620,14 @@ pub fn specs(cx: &Ctx) -> Frame {
 
     if let Some(b) = &i.battery {
         let mut rows = vec![(l.pick(texts::specs::LEVEL), fmt::level(l, b))];
+        if i.battery_capacity_mah.is_some() {
+            if let Some(v) = b.design {
+                rows.push((l.pick(texts::specs::GAUGE_CAPACITY), fmt::mah(v)));
+            }
+            if let Some(v) = b.full {
+                rows.push((l.pick(texts::specs::FULL_CHARGE_CAPACITY), fmt::mah(v)));
+            }
+        }
         if let Some(v) = b.temp {
             rows.push((l.pick(texts::specs::TEMPERATURE), fmt::celsius(v)));
         }
@@ -738,10 +775,10 @@ pub fn reboot(cx: &Ctx) -> Frame {
     let mut out = Vec::new();
     let top = t.m.content_top;
     let mut y = widgets::section_first(&mut c, t, f, top, l.pick(texts::reboot::TO));
-    let rows: Vec<Row> = REBOOT_TARGETS
-        .iter()
-        .enumerate()
-        .map(|(k, &(title, sub))| {
+    let offered = (0..TARGETS.len()).filter(|&k| s.supports_edl || TARGETS[k] != Target::Edl);
+    let rows: Vec<Row> = offered.clone()
+        .map(|k| {
+            let (title, sub) = REBOOT_TARGETS[k];
             let r = Row::new(l.pick(title)).trail(Trail::Check(s.reboot == k));
             match sub {
                 Some(text) => r.subtitle(l.pick(text)),
@@ -750,7 +787,7 @@ pub fn reboot(cx: &Ctx) -> Frame {
         })
         .collect();
     let targets = widgets::list(&mut c, t, f, y, &rows);
-    let picks: Vec<Action> = (0..TARGETS.len()).map(Action::RebootTarget).collect();
+    let picks: Vec<Action> = offered.map(Action::RebootTarget).collect();
     out.extend(hits(&targets.rows, &picks));
     y = targets.bottom;
     if let Some(slot) = cx.info.slot {
@@ -1483,7 +1520,7 @@ pub fn search(cx: &Ctx) -> Frame {
     if s.search.trim().is_empty() {
         widgets::footnote(&mut c, t, f, top, l.pick(texts::search::HOW));
     } else {
-        let found = search::find_on(&s.search, l, |screen| s.offers(screen));
+        let found = search::find_available(&s.search, l, |screen| s.offers(screen), s.supports_vibration);
         if found.is_empty() {
             let none = texts::search::none(l, s.search.trim());
             widgets::list(&mut c, t, f, top, &[Row::new(&none).trail(Trail::None)]);
