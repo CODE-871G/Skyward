@@ -88,7 +88,7 @@ Skyward 是使用 Rust 编写的 recovery，从零开始编写。
 
 | 机型 | 代号 | 测试的系统版本 |
 | --- | --- | --- |
-| 小米平板 6S Pro 12.4 | `sheng` | OS3.0.306.0.WNXCNXM（国行，Android 16） |
+| 小米平板 6S Pro 12.4 | `sheng` | OS3.0.306.0.WNXCNXM（Android 16） |
 | 小米 17 Ultra | `nezha` | OS4.0.4.0.XPACNXM（Android 17） |
 | 小米 13 Ultra | `ishtar` | OS3.0.308.0.WMACNXM（Android 16） |
 | REDMI K60 Pro | `socrates` | OS4.0.0.24.XMKCNXM（Android 17） |

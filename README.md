@@ -103,7 +103,7 @@ merged, super and the logical partitions in it are not flashed.
 
 | Device | Codename | Tested system version |
 | --- | --- | --- |
-| Xiaomi Pad 6S Pro 12.4 | `sheng` | OS3.0.306.0.WNXCNXM (China, Android 16) |
+| Xiaomi Pad 6S Pro 12.4 | `sheng` | OS3.0.306.0.WNXCNXM (Android 16) |
 | Xiaomi 17 Ultra | `nezha` | OS4.0.4.0.XPACNXM (Android 17) |
 | Xiaomi 13 Ultra | `ishtar` | OS3.0.308.0.WMACNXM (Android 16) |
 | REDMI K60 Pro | `socrates` | OS4.0.0.24.XMKCNXM (Android 17) |
