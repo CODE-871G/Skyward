@@ -594,10 +594,9 @@ fn update_system<S>(ctx: &mut Context, mount: &Mount<S>, update: &Update) -> Res
     if ctx.shared.cancelled() {
         return Ok(Done::Decided(Outcome::Cancelled));
     }
-    if let Some(snaps) = skyward_vab::snapshots::Snapshots::lock(false)? {
-        if snaps.awaiting_file_cleanup()? {
-            return Ok(Done::Decided(Outcome::Refused(Refusal::AwaitingCleanup)));
-        }
+    if let Some(snaps) = skyward_vab::snapshots::Snapshots::lock(false)?
+        && snaps.awaiting_file_cleanup()? {
+        return Ok(Done::Decided(Outcome::Refused(Refusal::AwaitingCleanup)));
     }
     let version = update.version().map(str::to_string);
     let wipe = update.wipes();

@@ -1,9 +1,7 @@
 name: Build
 
-# Every push is linted and tested, and the recovery is built for every
-# device in devices/, each image zipped. A tag starting with v publishes
-# those zips as a release, each shown as the phone it is for. Run by hand,
-# it can build for one device alone.
+# Branch pushes build every device. A version tag builds and publishes sheng.
+# A manual run builds the selected device or all devices when left empty.
 on:
   push:
     branches: ["**"]
@@ -95,7 +93,7 @@ jobs:
       - uses: actions/checkout@v7
       - id: list
         env:
-          DEVICE: ${{ inputs.device }}
+          DEVICE: ${{ github.event_name == 'push' && github.ref_type == 'tag' && 'sheng' || inputs.device }}
         run: |
           if [ -n "$DEVICE" ]; then
             test -f "devices/$DEVICE.toml"
@@ -108,6 +106,8 @@ jobs:
     name: Recovery for ${{ matrix.device }}
     needs: [tools, devices]
     runs-on: ubuntu-24.04
+    outputs:
+      zip: ${{ steps.pack.outputs.name }}.zip
     strategy:
       fail-fast: false
       matrix:
@@ -168,38 +168,27 @@ jobs:
 
   release:
     name: Publish the release
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [tag, check, recovery]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      # The devices' configurations say which phone each zip is for.
-      - uses: actions/checkout@v7
-      # Each artifact is a zip, which the download keeps whole under its
-      # name, as it is handed out.
       - uses: actions/download-artifact@v8
         with:
-          pattern: skyward-*
+          name: ${{ needs.recovery.outputs.zip }}
           path: images
-          merge-multiple: true
           skip-decompress: true
-      - name: Sum the zips
-        working-directory: images
-        run: sha256sum -- *.zip > SHA256SUMS
-      # Each zip shows on the release as the phone it is for, its model and
-      # then its codename, which is how people look for theirs; a device
-      # whose zip is missing stops the release.
       - name: Publish the release
+        working-directory: images
         env:
+          ZIP: ${{ needs.recovery.outputs.zip }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          zips=()
-          for config in devices/*.toml; do
-            device=$(basename "$config" .toml)
-            model=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["device"]["model"])' "$config")
-            zip=$(ls images/skyward-"$GITHUB_REF_NAME"-"$device"-*.zip)
-            zips+=("$zip#$model ($device)")
-          done
-          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes "${zips[@]}" images/SHA256SUMS
+          [[ "$ZIP" == "skyward-$GITHUB_REF_NAME-sheng-"*.zip ]]
+          test "$(unzip -Z1 "$ZIP")" = "${ZIP%.zip}.img"
+          unzip -tq "$ZIP"
+          sha256sum -- "$ZIP" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes \
+            "$ZIP#Xiaomi Pad 6S Pro (sheng)" SHA256SUMS

@@ -602,7 +602,7 @@ mod tests {
             mount::mount_ro(&m.device, &at)?;
             let file = fs::File::open(at.join("probe"))?;
             let busy = pin(&[], mounted, None)?;
-            assert_eq!(busy, [at.clone()]);
+            assert_eq!(busy.as_slice(), std::slice::from_ref(&at));
             skyward_vab::release_partitions(mounted, &busy)?;
             drop(file);
             assert!(mount::visible(&at)?.is_none());
@@ -610,7 +610,7 @@ mod tests {
             assert!(skyward_vab::release_partitions(mounted, &[]).is_err());
             mount::mount_ro(&m.device, &at)?;
             let busy = pin(&[], mounted, None)?;
-            assert_eq!(busy, [at.clone()]);
+            assert_eq!(busy.as_slice(), std::slice::from_ref(&at));
             skyward_vab::release_partitions(mounted, &busy)?;
             assert!(dm::status(&m.partition)?.is_some());
             return Ok(());

@@ -1035,14 +1035,13 @@ fn detach(services: &[Service], cfg: &DeviceConfig) -> Detach {
     Box::new(move || {
         let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
         let mounted = skyward_vab::mounted_partitions(slot)?;
-        if let Some(wlan) = &wlan {
-            if let Err(e) = wlan::preserve(wlan, &sources) {
-                // A damaged vendor can arrive here precisely to be repaired.
-                if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-                    skyward_sys::kmsg(&format!("installed WLAN runtime is incomplete, continuing release: {e:#}"))?;
-                } else {
-                    return Err(e);
-                }
+        if let Some(wlan) = &wlan
+            && let Err(e) = wlan::preserve(wlan, &sources) {
+            // A damaged vendor can arrive here precisely to be repaired.
+            if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                skyward_sys::kmsg(&format!("installed WLAN runtime is incomplete, continuing release: {e:#}"))?;
+            } else {
+                return Err(e);
             }
         }
         secure::preserve_bundles(&mounted)?;
