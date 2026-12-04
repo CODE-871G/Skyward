@@ -142,7 +142,7 @@ probe = "http://connect.rom.miui.com/generate_204"
 [stock]
 wait_for_cow_nodes = true
 version = "OS3.0.306.0.WNXCNXM"
-package = "https://bn.d.miui.com/OS3.0.306.0.WNXCNXM/sheng-ota_full-OS3.0.306.0.WNXCNXM-user-16.0-997f7fa308.zip"
+package = "https://bkt-sgp-miui-ota-update-alisgp.oss-ap-southeast-1.aliyuncs.com/OS3.0.306.0.WNXCNXM/sheng-ota_full-OS3.0.306.0.WNXCNXM-user-16.0-997f7fa308.zip"
 recovery = "6262172299c1a4b275d262fcead0b72f27a2775cae345df1e0c3e9ae0b646bce"
 
 # This Wi-Fi-only tablet has no cellular modem/EFS backup set.
