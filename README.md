@@ -145,8 +145,9 @@ Skyward needs an unlocked bootloader.
 
 ### Xiaomi Pad 6S Pro (sheng)
 
-Download **Xiaomi Pad 6S Pro (sheng)** and compare the ZIP's SHA-256 with the
-digest on the [release page](https://github.com/CODE-871G/Skyward/releases/tag/v0.5.0).
+Find `v0.5.0` in this fork's [releases](https://github.com/CODE-871G/Skyward/releases).
+Download **Xiaomi Pad 6S Pro (sheng)** and verify the ZIP's SHA-256 against its
+entry in the release's `SHA256SUMS` file.
 The following example is for the tested Chinese firmware and slot A. In bootloader
 fastboot, check that the product is `sheng` and the current slot is `a` before flashing.
 
@@ -260,28 +261,26 @@ is built as a static program:
 RUSTFLAGS="-C target-feature=+crt-static" cargo ndk -t arm64-v8a --platform 30 build --release -p skyward-system-init --target-dir target/system-init
 ```
 
-For the tablet, use `devices/sheng.toml` in both packer commands and place the stock image in `target/stock/sheng/recovery.img`.
-
-The packer takes the stock recovery partition out of the build's full update
+For the Xiaomi Pad 6S Pro, the packer takes the stock recovery partition out of the full update
 package on Xiaomi's server, reading only the part of the package the partition is
 in, and checks its SHA-256 against the device file:
 
 ```sh
-target/release/skyward-pack stock --config devices/nezha.toml --out target/stock/nezha/recovery.img
+target/release/skyward-pack stock --config devices/sheng.toml --out target/stock/sheng/recovery.img
 ```
 
 Then it builds the image on top of it:
 
 ```sh
 target/release/skyward-pack recovery \
-  --stock target/stock/nezha/recovery.img \
+  --stock target/stock/sheng/recovery.img \
   --binary target/aarch64-linux-android/release/skyward \
   --system-init target/system-init/aarch64-linux-android/release/system-init \
-  --config devices/nezha.toml \
+  --config devices/sheng.toml \
   --font resources/fonts/MiSansVF.ttf \
   --mono resources/fonts/KirkMono-Regular.ttf \
   --mono-license resources/fonts/KirkMono-OFL.txt \
-  --out target/skyward-nezha.img
+  --out target/skyward-v0.5.0-sheng-OS3.0.306.0.WNXCNXM.img
 ```
 
 Tests and lints run on the computer; what runs only on the phone is linted for it:
