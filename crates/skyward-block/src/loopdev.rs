@@ -6,9 +6,11 @@ pub use android::*;
 
 #[cfg(target_os = "android")]
 mod android {
-    use anyhow::{Context, Result};
+    use anyhow::{ensure, Context, Result};
     use std::fs::File;
-    use std::os::fd::AsRawFd;
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
 
     const CONTROL: &str = "/dev/loop-control";
@@ -72,6 +74,38 @@ mod android {
             return Err(std::io::Error::last_os_error()).with_context(|| format!("point {} at {}", path.display(), file.display()));
         }
         Ok(path)
+    }
+
+    /// Move a read-only loop to a sealed RAM copy before replacing the
+    /// partition beneath it. The active mount and its open files keep the
+    /// same device, offsets and contents. Only the loop's range is copied.
+    pub fn preserve(device: &Path, backing: &Path) -> Result<()> {
+        let dev = File::open(device)?;
+        let mut info: Info = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(dev.as_raw_fd(), 0x4c05, &mut info) } < 0 { // LOOP_GET_STATUS64
+            return Err(std::io::Error::last_os_error()).context("read loop backing identity");
+        }
+        let mut source = File::open(backing)?;
+        let md = source.metadata()?;
+        ensure!(info.flags & READ_ONLY != 0 && (info.device, info.inode) == (md.dev(), md.ino()),
+                "{} no longer holds the read-only {}", device.display(), backing.display());
+        let available = md.len().checked_sub(info.offset).context("loop offset outside its file")?;
+        let size = if info.size_limit == 0 { available } else { info.size_limit.min(available) };
+        let fd = unsafe { libc::syscall(libc::SYS_memfd_create, c"skyward-apex".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+        if fd < 0 { return Err(std::io::Error::last_os_error()).context("allocate RAM backing for loop"); }
+        let mut copy = unsafe { File::from_raw_fd(fd as i32) };
+        copy.set_len(md.len())?;
+        source.seek(SeekFrom::Start(info.offset))?;
+        copy.seek(SeekFrom::Start(info.offset))?;
+        ensure!(std::io::copy(&mut source.take(size), &mut copy)? == size, "short read of {}", backing.display());
+        let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        if unsafe { libc::fcntl(copy.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("seal loop backing");
+        }
+        if unsafe { libc::ioctl(dev.as_raw_fd(), 0x4c06, copy.as_raw_fd()) } < 0 { // LOOP_CHANGE_FD
+            return Err(std::io::Error::last_os_error()).with_context(|| format!("move {} to RAM", device.display()));
+        }
+        Ok(())
     }
 
     /// Where the kernel put the loop device it just handed out: Android

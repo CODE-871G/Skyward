@@ -8,7 +8,7 @@ impl App {
         let l = self.state.lang;
         match action {
             Action::Open(s) => {
-                if s == Screen::Search && self.screen() == Screen::Home {
+                if !self.tablet_mode && s == Screen::Search && self.screen() == Screen::Home {
                     // The bar moves up from where it stands unfolded: a
                     // page easing there for the keys gets there at once.
                     if let Some((rest, _)) = self.seek.take() {
@@ -62,6 +62,7 @@ impl App {
             Action::Toggle(switch) => {
                 let on = match switch {
                     Switch::Vibrate => &mut self.state.vibrate,
+                    Switch::AutoRotate => &mut self.state.auto_rotate,
                     Switch::FileTransfer => &mut self.state.file_transfer,
                     Switch::Compress => &mut self.state.compress,
                     Switch::Verify => &mut self.state.verify,
@@ -86,8 +87,10 @@ impl App {
                 return vec![if row.mounted { Effect::Unmount(base) } else { Effect::Mount(base) }];
             }
             Action::RebootTarget(i) => {
-                self.state.reboot = i;
-                self.refresh();
+                if TARGETS.get(i).is_some_and(|t| *t != Target::Edl || self.state.supports_edl) {
+                    self.state.reboot = i;
+                    self.refresh();
+                }
             }
             // Everything takes in every part, so choosing it leaves the
             // parts out, and choosing a part on its own leaves it out.
@@ -328,7 +331,8 @@ impl App {
                 self.refresh_text();
             }
             Action::TermKey(key) => {
-                let Some(term) = self.term.as_mut() else { return Vec::new() };
+                let Some(term) = self.term.as_mut() else { return Vec::new();
+                };
                 let bytes = term.key(key);
                 let running = term.running;
                 self.refresh();
@@ -403,7 +407,8 @@ impl App {
             Action::JoinNetwork(i) => {
                 let w = self.state.wlan.as_ref().expect("networks show on a phone whose WLAN is brought up");
                 // A scan may have changed the list since the page was drawn.
-                let Some(network) = w.networks.get(i).cloned() else { return Vec::new() };
+                let Some(network) = w.networks.get(i).cloned() else { return Vec::new();
+                };
                 if w.joined.as_ref().is_some_and(|j| j.ssid == network.ssid) {
                     return self.act(Action::OpenJoined, now);
                 }
@@ -423,13 +428,15 @@ impl App {
             }
             Action::NetworkDetails(i) => {
                 let w = self.state.wlan.as_ref().expect("networks show on a phone whose WLAN is brought up");
-                let Some(network) = w.networks.get(i).cloned() else { return Vec::new() };
+                let Some(network) = w.networks.get(i).cloned() else { return Vec::new();
+                };
                 self.state.details = Some(network);
                 self.open(Screen::WlanNetwork);
             }
             Action::OpenJoined => {
                 let w = self.state.wlan.as_ref().expect("a network is chosen on a phone whose WLAN is brought up");
-                let Some(j) = w.joined.clone() else { return Vec::new() };
+                let Some(j) = w.joined.clone() else { return Vec::new();
+                };
                 // As found, where it still is; as it was chosen otherwise.
                 let found = w.networks.iter().find(|n| n.ssid == j.ssid).cloned();
                 let network = found.unwrap_or(Network {
@@ -621,7 +628,7 @@ impl App {
             Cap::Show(layer) => self.state.layer = layer,
             Cap::Enter => match self.screen() {
                 Screen::Search => {
-                    if let Some(first) = search::find_on(&self.state.search, l, |screen| self.state.offers(screen)).first() {
+                    if let Some(first) = search::find_available(&self.state.search, l, |screen| self.state.offers(screen), self.state.supports_vibration).first() {
                         return self.act(Action::Open(first.screen), now);
                     }
                 }

@@ -16,9 +16,9 @@ use crate::glow::{self, GlowClock};
 use crate::lang::{same, Lang, Text};
 use crate::motion::{self, Spring};
 use crate::pages::{self, Band, Ctx};
-use crate::sprite::{Blurs, Sprite};
 use crate::search;
 use crate::settings::Settings;
+use crate::sprite::{Blurs, Sprite};
 use crate::term::{self, Term, TermKey};
 use crate::texts;
 use crate::theme::Theme;
@@ -55,6 +55,8 @@ mod skyward;
 mod state;
 mod systems;
 mod terminal;
+#[cfg(test)]
+mod tablet;
 #[cfg(test)]
 mod testing;
 mod update;
@@ -1057,6 +1059,10 @@ fn keyboard_strip(t: &Theme, frame: &Frame) -> (Canvas, i32) {
 }
 
 pub struct App {
+    tablet: Option<crate::tablet::Tablet>,
+    tablet_mode: bool,
+    full_width: u32,
+    minimum_brightness: f32,
     pub state: State,
     /// The pages open, the one shown last: each with how far it is
     /// scrolled and where the keys are on it.
@@ -1139,6 +1145,7 @@ pub struct App {
     /// while other pages show.
     term: Option<Term>,
     display_on: bool,
+    touching: bool,
     /// When the screen was last touched or a key pressed; set on the first
     /// tick, so the time before the UI started does not count.
     active: Option<u64>,
@@ -1158,6 +1165,8 @@ pub struct App {
     charging: Option<Charging>,
     charge_art: Option<charge::Art>,
     charge_canvas: Option<Canvas>,
+    /// Charging covers the physical display, wider than a tablet detail pane.
+    charge_dither: Option<glow::Dither>,
     /// While a text field's cursor is up: the page, how many edits had
     /// been typed, and when it came up whole on them. It shows for the
     /// first half of each blink from then on, so it is whole again at each
@@ -1202,6 +1211,10 @@ pub struct App {
 impl App {
     pub fn new(start: Screen, w: u32, h: u32, px_per_dp: f32) -> Self {
         App {
+            tablet: None,
+            tablet_mode: false,
+            full_width: w,
+            minimum_brightness: MIN_BRIGHTNESS,
             state: State::default(),
             stack: vec![(start, 0.0, Focus::Unset)],
             frame: None,
@@ -1238,6 +1251,7 @@ impl App {
             glow: None,
             term: None,
             display_on: true,
+            touching: false,
             active: None,
             woke_at: None,
             bright: full_brightness(),
@@ -1246,6 +1260,7 @@ impl App {
             charging: None,
             charge_art: None,
             charge_canvas: None,
+            charge_dither: None,
             blink: None,
             edits: 0,
             caret_shown: false,
@@ -1272,6 +1287,73 @@ impl App {
         self.corners = radius;
     }
 
+    /// Apply device capabilities before the first frame is drawn.
+    pub fn configure_device(&mut self, cfg: &skyward_config::DeviceConfig) {
+        self.state.supports_vibration = cfg.device.supports_vibration.unwrap_or(cfg.haptics.is_some());
+        self.state.supports_edl = cfg.device.supports_edl;
+        self.state.tablet = cfg.device.tablet;
+        if let (Some(bottom), Some(top)) = (cfg.display.minimum_brightness, cfg.display.normal_brightness) {
+            self.minimum_brightness = bottom as f32 / top as f32;
+        }
+        self.resize(self.full_width, self.h);
+        self.refresh();
+    }
+
+    /// Rebuild geometry-dependent art without replacing pages, jobs or typed text.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let tablet = self.state.tablet && self.screen() != Screen::Fastboot
+            && width.min(height) as f32 / self.px_per_dp >= 600.0;
+        if (self.full_width, self.h, self.tablet_mode) == (width, height, tablet) {
+            return;
+        }
+        self.full_width = width;
+        self.h = height;
+        self.tablet_mode = tablet;
+        let sidebar = if tablet { width / 3 } else { 0 };
+        self.w = width - sidebar;
+        self.tablet = tablet.then(|| crate::tablet::Tablet::new(sidebar, self.w, height, self.px_per_dp));
+        self.end_turn();
+        self.backdrop = None;
+        self.morph = None;
+        self.cue = None;
+        self.drag = Drag::Idle;
+        self.tracker = Tracker::default();
+        self.state.held = None;
+        self.state.confirm = 0.0;
+        self.search_words = None;
+        self.chip = None;
+        self.button_chip = None;
+        self.dither = None;
+        self.charge_art = None;
+        self.charge_canvas = None;
+        self.charge_dither = None;
+        let glow = self.glow.take();
+        self.settle_page();
+        self.glow = glow;
+        self.refresh();
+        self.spare.clear();
+    }
+
+    /// Fastbootd always uses the panel's original direction and full width.
+    pub fn rotation(&self) -> crate::rotation::Rotation {
+        if self.state.tablet && self.screen() != Screen::Fastboot {
+            self.state.rotation
+        } else {
+            crate::rotation::Rotation::Native
+        }
+    }
+
+    /// A stable sensor reading may change direction while the panel is lit.
+    pub fn follow_rotation(&mut self, rotation: crate::rotation::Rotation) {
+        if self.rotation_enabled() && !self.touching {
+            self.state.rotation = rotation;
+        }
+    }
+
+    pub fn rotation_enabled(&self) -> bool {
+        self.state.tablet && self.state.auto_rotate && self.display_on && self.screen() != Screen::Fastboot
+    }
+
     pub fn theme(&self) -> Theme {
         if self.state.dark {
             Theme::dark(self.w, self.h, self.px_per_dp)
@@ -1282,6 +1364,15 @@ impl App {
 
     pub fn screen(&self) -> Screen {
         self.top().0
+    }
+
+    pub(crate) fn tablet_selection(&self) -> Screen {
+        self.stack.iter().map(|p| p.0).find(|&s| crate::tablet::is_section(s)).unwrap_or(Screen::About)
+    }
+
+    fn can_go_back(&self) -> bool {
+        self.stack.len() > 1 && !(self.tablet_mode && self.stack.len() == 2
+            && self.stack[0].0 == Screen::Home && crate::tablet::is_section(self.screen()))
     }
 
     fn top(&self) -> &(Screen, f32, Focus) {
@@ -1537,7 +1628,8 @@ impl App {
 
     /// Bring the bar and its title in or out as the page scrolls.
     fn follow_scroll(&mut self, now: u64) {
-        let Some((title, bar)) = self.bar_wanted() else { return };
+        let Some((title, bar)) = self.bar_wanted() else { return;
+        };
         self.title.set(title, now);
         self.bar.set(bar, now);
         if self.title.moving(now) || self.bar.moving(now) {
@@ -1582,6 +1674,9 @@ impl App {
 
     /// The page's readings changed (battery, storage): render it again.
     pub fn refresh(&mut self) {
+        if self.tablet_mode && self.screen() == Screen::Home {
+            self.stack.push((Screen::About, 0.0, Focus::Unset));
+        }
         self.frame = None;
         self.stale.clear();
         self.spots = None;

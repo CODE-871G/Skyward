@@ -4,7 +4,7 @@
 //! stand each time that changes.
 
 use anyhow::{bail, ensure, Context, Result};
-use skyward_config::{Firmware, Wlan as Config};
+use skyward_config::Wlan as Config;
 use skyward_net::dhcp::{self, Kept, Lease};
 use skyward_net::http::Servers;
 use skyward_net::iface;
@@ -19,16 +19,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-
-/// The first folder the firmware loader looks in that a recovery can
-/// write.
-const FIRMWARE: &str = "/etc/firmware";
-
-/// Where a partition a firmware file is read from is mounted meanwhile.
-const PARTITIONS: &str = "/skyward/wlan";
 
 /// The supplicant's settings, and the folder of its control socket, in the
 /// recovery service's own folder.
@@ -37,6 +30,10 @@ const HOME: &str = "/skyward/run/supplicant";
 /// The user the supplicant takes on as it starts, who has to be able to
 /// make its socket.
 const WIFI: u32 = 1010;
+
+const ASSETS: &str = "/skyward/run/wlan-assets";
+// A startup using the installed vendor must finish before it is detached.
+static ASSET_LOCK: Mutex<()> = Mutex::new(());
 
 /// How long the driver may take to make its interface, the chip's firmware
 /// loading meanwhile.
@@ -298,8 +295,12 @@ impl Station {
     }
 
     fn start(&self) -> Result<Running> {
-        bring_up(&self.cfg, &self.modules)?;
-        let mut child = start_supplicant(&self.cfg, self.libraries.as_deref())?;
+        let mut child = {
+            let _guard = ASSET_LOCK.lock().unwrap();
+            let (cfg, modules) = startup_assets(&self.cfg, &self.modules);
+            bring_up(&cfg, &modules)?;
+            start_supplicant(&cfg, self.libraries.as_deref())?
+        };
         let socket = Path::new(HOME).join("sockets").join(&self.cfg.interface);
         let connected = (|| -> Result<(Control, Control)> {
             let control = Control::open(&socket)?;
@@ -620,13 +621,88 @@ impl Station {
     }
 }
 
+fn startup_assets(cfg: &Config, modules: &[PathBuf]) -> (Config, Vec<PathBuf>) {
+    let mut cfg = cfg.clone();
+    let mut modules = modules.to_vec();
+    let assets = Path::new(ASSETS);
+    if !cfg.detached_libraries.is_empty() && assets.is_dir() {
+        cfg.supplicant = assets.join("supplicant").to_string_lossy().into_owned();
+        cfg.libraries.insert(0, assets.join("lib").to_string_lossy().into_owned());
+        modules = vec![assets.join("modules")];
+        for file in cfg.firmware.iter_mut().filter(|f| f.partition.is_none()) {
+            file.path = assets.join("firmware").join(&file.name).to_string_lossy().into_owned();
+        }
+    }
+    (cfg, modules)
+}
+
+/// Snapshot only the pieces of this radio that live on partitions about
+/// to be overwritten. Never open persist or activate the radio to do so.
+pub fn preserve(cfg: &Config, sources: &[String]) -> Result<()> {
+    if cfg.detached_libraries.is_empty() {
+        return Ok(());
+    }
+    let _guard = ASSET_LOCK.lock().unwrap();
+    let assets = Path::new(ASSETS);
+    if assets.is_dir() || !Path::new(&cfg.supplicant).try_exists()? {
+        // An empty slot can still receive a new system over USB.
+        return Ok(());
+    }
+    let parent = assets.parent().unwrap();
+    let temp = tempfile::Builder::new().prefix(".wlan-").tempdir_in(parent)?;
+    let dir = temp.path();
+    fs::copy(&cfg.supplicant, dir.join("supplicant")).context("preserve the WLAN supplicant")?;
+    let lib = dir.join("lib");
+    fs::create_dir(&lib)?;
+    for library in &cfg.detached_libraries {
+        let name = Path::new(library).file_name().context("missing WLAN library name")?;
+        fs::copy(library, lib.join(name)).with_context(|| format!("preserve {library}"))?;
+    }
+    for file in cfg.firmware.iter().filter(|f| f.partition.is_none()) {
+        let target = dir.join("firmware").join(&file.name);
+        fs::create_dir_all(target.parent().context("missing firmware directory")?)?;
+        match fs::copy(&file.path, target) {
+            Err(e) if file.optional && e.kind() == std::io::ErrorKind::NotFound => {}
+            other => { other.with_context(|| format!("preserve {}", file.path))?; }
+        }
+    }
+    let modules = dir.join("modules");
+    fs::create_dir(&modules)?;
+    let dirs = sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<Vec<_>>>()?;
+    let mut deps = String::new();
+    for name in &cfg.modules {
+        let ko = format!("{name}.ko");
+        let source = dirs.iter().find(|d| d.join(&ko).is_file())
+            .ok_or(std::io::ErrorKind::NotFound).map_err(std::io::Error::from).with_context(|| format!("find {ko}"))?;
+        let graph = skyward_modules::parse_dep(source)?;
+        for member in graph.load_order(&[ko]) {
+            let dest = modules.join(&member);
+            if dest.exists() {
+                continue;
+            }
+            let path = graph.resolve_path(&member).ok_or(std::io::ErrorKind::NotFound)
+                .map_err(std::io::Error::from).with_context(|| format!("find {member} under {}", source.display()))?;
+            // Installed modules can be symlinks into the vendor_boot ramdisk.
+            fs::copy(&path, dest).with_context(|| format!("preserve {}", path.display()))?;
+            if let Some(needs) = graph.deps.get(&member) {
+                deps.push_str(&format!("{member}: {}\n", needs.join(" ")));
+            }
+        }
+    }
+    fs::write(modules.join("modules.dep"), deps)?;
+    // Publish all assets together. A failed copy drops the temporary tree.
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
+    fs::rename(dir, assets)?;
+    Ok(())
+}
+
 /// Load the driver where its interface is not there yet, and bring the
 /// interface up.
 fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
     let net = Path::new("/sys/class/net").join(&cfg.interface);
     if !net.exists() {
         for file in &cfg.firmware {
-            place(file)?;
+            crate::firmware::place(file)?;
         }
         for path in skyward_modules::load(modules, &cfg.modules)? {
             skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
@@ -634,41 +710,29 @@ fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
         for w in &cfg.writes {
             fs::write(&w.path, &w.value).with_context(|| format!("write {} to {}", w.value, w.path))?;
         }
-        let until = Instant::now() + INTERFACE_WAIT;
-        while !net.exists() {
-            ensure!(Instant::now() < until, "the driver made no {} in {} seconds", cfg.interface, INTERFACE_WAIT.as_secs());
-            thread::sleep(Duration::from_millis(100));
-        }
     }
-    iface::set_up(&cfg.interface, true)
+    let until = Instant::now() + INTERFACE_WAIT;
+    while !net.exists() {
+        ensure!(Instant::now() < until, "the driver made no {} in {} seconds", cfg.interface, INTERFACE_WAIT.as_secs());
+        thread::sleep(Duration::from_millis(100));
+    }
+    enable_when_ready(until, || iface::set_up(&cfg.interface, true))
 }
 
-/// Put a file the driver asks for where the firmware loader looks. One the
-/// phone may be without is passed over where the phone has none, and the
-/// loader then tells the driver so, as it does in the phone's own system.
-fn place(file: &Firmware) -> Result<()> {
-    let to = Path::new(FIRMWARE).join(&file.name);
-    let dir = to.parent().expect("a firmware file is in a folder");
-    fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
-    let held = |path: &Path| match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if file.optional && e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    };
-    let bytes = match &file.partition {
-        None => held(Path::new(&file.path)).with_context(|| format!("read {}", file.path))?,
-        Some(partition) => {
-            let at = Path::new(PARTITIONS).join(partition);
-            fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
-            skyward_block::mount::mount_ro(&Path::new(skyward_block::BY_NAME).join(partition), &at)?;
-            let read = held(&at.join(&file.path)).with_context(|| format!("read {} on {partition}", file.path));
-            skyward_block::mount::umount(&at)?;
-            read?
+/// Qualcomm can register wlan0 before it will accept IFF_UP, including
+/// while the previous power-down is finishing.
+fn enable_when_ready(until: Instant, mut enable: impl FnMut() -> Result<()>) -> Result<()> {
+    loop {
+        if let Err(e) = enable() {
+            let busy = e.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error()) == Some(libc::EBUSY);
+            let left = until.saturating_duration_since(Instant::now());
+            if !busy || left.is_zero() {
+                return Err(e);
+            }
+            thread::sleep(left.min(Duration::from_millis(200)));
+        } else {
+            return Ok(());
         }
-    };
-    match bytes {
-        Some(bytes) => fs::write(&to, bytes).with_context(|| format!("write {}", to.display())),
-        None => skyward_sys::kmsg(&format!("the phone has no {}, and the driver starts without it", file.path)),
     }
 }
 
@@ -731,4 +795,152 @@ fn end(child: &mut Child, control: Option<&Control>) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    #[test]
+    #[ignore = "requires sheng .306 recovery with the source slot mounted"]
+    fn cached_radio_assets_remain_usable_after_vendor_disappears() -> Result<()> {
+        use skyward_block::mount;
+        use std::{os::unix::fs::MetadataExt, ptr};
+        let cfg = skyward_config::DeviceConfig::parse(include_str!("../../../devices/sheng.toml"))?;
+        ensure!(skyward_sys::prop("ro.product.device").as_deref() == Some("sheng"), "requires sheng");
+        let wlan = cfg.wlan.unwrap();
+        let sources = cfg.modules.sources;
+        let dirs = sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<Vec<_>>>()?;
+        let assets = Path::new(ASSETS);
+        let run = assets.parent().unwrap();
+        let vendor = Path::new("/vendor");
+        let mask = |dir: &Path| mount::mount(Path::new("tmpfs"), dir, "tmpfs", &["size=96m".into()]);
+        if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 ||
+           unsafe { libc::mount(ptr::null(), c"/".as_ptr(), ptr::null(), libc::MS_REC | libc::MS_PRIVATE, ptr::null()) } != 0 {
+            return Err(io::Error::last_os_error()).context("isolate the radio test's mounts");
+        }
+        mask(run)?;
+        mask(vendor)?;
+        preserve(&wlan, &sources)?;
+        assert!(!assets.exists(), "an empty slot must still allow installation");
+        mount::umount(vendor)?;
+        let mut broken = wlan.clone();
+        broken.detached_libraries.push("/vendor/lib64/skyward-qa-nonexistent.so".into());
+        assert!(preserve(&broken, &sources).is_err());
+        assert_eq!(fs::read_dir(run)?.count(), 0, "an incomplete cache must leave no files");
+        assert_eq!(startup_assets(&wlan, &dirs).0.supplicant, wlan.supplicant);
+
+        let since = Instant::now();
+        preserve(&wlan, &sources)?;
+        let elapsed = since.elapsed();
+        let (cached, saved_dirs) = startup_assets(&wlan, &dirs);
+        assert_eq!(Path::new(&cached.supplicant), assets.join("supplicant"));
+        assert_eq!(saved_dirs, [assets.join("modules")]);
+        let mut bytes = 0;
+        let mut check_copy = |src: &Path, dst: &Path| -> Result<()> {
+            ensure!(Process::new("/system/bin/cmp").arg(src).arg(dst).status()?.success(), "{} differs", dst.display());
+            bytes += dst.metadata()?.len();
+            Ok(())
+        };
+        check_copy(Path::new(&wlan.supplicant), Path::new(&cached.supplicant))?;
+        for lib in &wlan.detached_libraries {
+            let file = Path::new(lib);
+            check_copy(file, &assets.join("lib").join(file.file_name().unwrap()))?;
+        }
+        for (src, dst) in wlan.firmware.iter().zip(&cached.firmware) {
+            if src.partition.is_none() {
+                check_copy(Path::new(&src.path), Path::new(&dst.path))?;
+            } else {
+                assert_eq!(src.path, dst.path);
+                assert!(!assets.join("firmware").join(&src.name).exists());
+            }
+        }
+        let cached_graph = skyward_modules::parse_dep(&saved_dirs[0])?;
+        for driver in &wlan.modules {
+            let root = [format!("{driver}.ko")];
+            let src = dirs.iter().find(|d| d.join(&root[0]).is_file()).context("missing module")?;
+            let graph = skyward_modules::parse_dep(src)?;
+            let order = graph.load_order(&root);
+            assert_eq!(order, cached_graph.load_order(&root));
+            for name in order {
+                check_copy(&graph.resolve_path(&name).unwrap(), &cached_graph.resolve_path(&name).unwrap())?;
+            }
+        }
+
+        let vndk = crate::secure::libraries()?.context("missing VNDK APEX")?;
+        mask(vendor)?;
+        mask(Path::new("/vendor_dlkm"))?;
+        assert!(!Path::new(&wlan.supplicant).exists());
+        let inode = fs::metadata(&cached.supplicant)?.ino();
+        preserve(&wlan, &sources)?;
+        assert_eq!(fs::metadata(&cached.supplicant)?.ino(), inode);
+        let mut libraries = cached.libraries;
+        libraries.push(vndk.display().to_string());
+        let list = Process::new("/system/bin/linker64").args(["--list", &cached.supplicant])
+            .env("LD_LIBRARY_PATH", libraries.join(":")).output()?;
+        ensure!(list.status.success(), "{}", String::from_utf8_lossy(&list.stderr));
+        let dependencies = String::from_utf8(list.stdout)?;
+        let mut from_cache = 0;
+        for line in dependencies.lines() {
+            let location = line.split_once(" => ").and_then(|(_, tail)| tail.split_whitespace().next()).context("unrecognized linker output")?;
+            if Path::new(location).starts_with(assets.join("lib")) { from_cache += 1; }
+            else { ensure!(location == "[vdso]" || location.starts_with("/system/") || Path::new(location).starts_with(&vndk), "{location}"); }
+        }
+        assert_eq!(from_cache, wlan.detached_libraries.len());
+        println!("WLAN preservation: {bytes} asset bytes + {} dependency-table bytes, {elapsed:?}, {} module files, {} linker entries ({} cached vendor libraries)",
+                 fs::metadata(saved_dirs[0].join("modules.dep"))?.len(), cached_graph.deps.len(), dependencies.lines().count(), from_cache);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Skyward with WLAN switched off and nearby access points"]
+    fn scans_after_cold_start_and_two_quick_reopens() -> Result<()> {
+        let cfg = skyward_config::DeviceConfig::load("/skyward/device.toml")?;
+        let wlan = cfg.wlan.context("no WLAN configured")?;
+        ensure!(!Path::new("/sys/class/net").join(&wlan.interface).exists(), "start in a fresh recovery with WLAN off");
+        let modules = cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<_>>()?;
+        let worker = Worker::start(wlan, modules, crate::secure::libraries()?, Servers::default())?;
+        for cycle in 1..=3 {
+            for (command, power) in [(Command::On, Power::On), (Command::Off, Power::Off)] {
+                worker.send(command);
+                let until = Instant::now() + Duration::from_secs(45);
+                loop {
+                    if let (Some(state), _) = worker.told() {
+                        if let Power::Failed(why) = &state.power { bail!("{why}"); }
+                        if state.power == power && (power == Power::Off || !state.networks.is_empty()) {
+                            println!("cycle {cycle}: {power:?}, {} networks", state.networks.len());
+                            break;
+                        }
+                    }
+                    ensure!(Instant::now() < until, "cycle {cycle} did not reach {power:?}");
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retries_a_busy_interface_until_the_driver_accepts_it() {
+        let mut calls = 0;
+        enable_when_ready(Instant::now() + Duration::from_secs(3), || {
+            calls += 1;
+            if calls < 3 { Err(io::Error::from_raw_os_error(libc::EBUSY)).context("bring wlan0 up") } else { Ok(()) }
+        }).unwrap();
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn reports_other_errors_and_preserves_the_last_busy_error_at_timeout() {
+        for (errno, wait) in [(libc::EPERM, INTERFACE_WAIT), (libc::EBUSY, Duration::ZERO)] {
+            let mut calls = 0;
+            let err = enable_when_ready(Instant::now() + wait, || {
+                calls += 1;
+                Err(io::Error::from_raw_os_error(errno)).context("bring wlan0 up")
+            }).unwrap_err();
+            assert_eq!(calls, 1);
+            assert_eq!(err.downcast_ref::<io::Error>().unwrap().raw_os_error(), Some(errno));
+        }
+    }
 }

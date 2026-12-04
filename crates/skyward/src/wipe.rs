@@ -12,7 +12,7 @@ use std::ffi::CString;
 use std::fs;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::thread;
@@ -137,6 +137,8 @@ pub enum Refusal {
 #[derive(Debug)]
 pub enum Stop {
     Refused(Refusal),
+    /// Factory reset released data but could not secure metadata before erasing.
+    NotStarted(anyhow::Error),
     /// The data partition did not open, for the parts in it.
     Closed(String),
     /// These users' own files are still locked, and the parts chosen are
@@ -219,7 +221,6 @@ impl Plan {
     /// again as it next starts. Unless `keep_memtag_mode`, the memory
     /// tagging asked of the bootloader is forgotten too.
     pub fn carry_out(self, keep_memtag_mode: bool, tell: &mut dyn FnMut(Event)) -> Result<(), Stop> {
-        tell(Event::At(Step::Data));
         // The second system's boot set, and what keeps it, go with the data
         // partition and /metadata: the installed system's goes back into
         // the boot partitions first, while /metadata still tells where it
@@ -228,6 +229,28 @@ impl Plan {
             skyward_systems::install::ensure_installed().map_err(failed(Step::Data))?;
         }
         release_data().map_err(failed(Step::Data))?;
+        let metadata_device = PathBuf::from(fstab::device(&self.metadata).map_err(Stop::NotStarted)?);
+        let mounts = mount::release(&metadata_device).map_err(Stop::NotStarted)?;
+        // A mount in another namespace also prevents mkfs. Detect it before discarding userdata.
+        let idle = fs::OpenOptions::new().read(true).custom_flags(libc::O_EXCL).open(&metadata_device);
+        let erased = match idle {
+            Ok(file) => self.erase_parts(file, tell),
+            Err(e) => Err(Stop::NotStarted(anyhow::Error::from(e).context("metadata is still in use"))),
+        };
+        if let Err(error) = erased {
+            if let Err(e) = mount::restore(&metadata_device, &mounts) {
+                let _ = skyward_sys::kmsg(&format!("also failed to remount metadata: {e:#}"));
+            }
+            return Err(error);
+        }
+        if !keep_memtag_mode {
+            bcb::forget_memtag_mode(&bcb::misc()).map_err(failed(Step::Metadata))?;
+        }
+        Ok(())
+    }
+
+    fn erase_parts(&self, metadata: fs::File, tell: &mut dyn FnMut(Event)) -> Result<(), Stop> {
+        tell(Event::At(Step::Data));
         let device = fstab::device(&self.data).map_err(failed(Step::Data))?;
         match &self.reformat {
             Some(filesystem) => erase::make(Path::new(&device), filesystem, &self.data.extras, casefolds(&self.data)),
@@ -240,11 +263,8 @@ impl Plan {
             remake_cache(cache, &made_as(cache)).map_err(failed(Step::Cache))?;
         }
         tell(Event::At(Step::Metadata));
-        remake(&self.metadata, &made_as(&self.metadata)).map_err(failed(Step::Metadata))?;
-        if !keep_memtag_mode {
-            bcb::forget_memtag_mode(&bcb::misc()).map_err(failed(Step::Metadata))?;
-        }
-        Ok(())
+        drop(metadata); // mkfs now takes the block device exclusively.
+        remake(&self.metadata, &made_as(&self.metadata)).map_err(failed(Step::Metadata))
     }
 }
 
@@ -803,6 +823,7 @@ impl Eraser {
 /// How erasing stopped, said for the kernel log.
 pub fn said(stop: &Stop) -> String {
     match stop {
+        Stop::NotStarted(e) => format!("nothing was erased: {e:#}"),
         Stop::Refused(r) => format!("refused: {r:?}"),
         Stop::Closed(why) => format!("the data partition did not open: {why}"),
         Stop::Locked(users) => format!("the own files of users {users:?} are locked"),

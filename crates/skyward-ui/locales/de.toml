@@ -586,6 +586,10 @@ wipe = "Daten löschen"
 relabel = "SELinux-Kontexte reparieren"
 filesystems = "Dateisysteme"
 
+[tablet]
+my_device = "Mein Gerät"
+busy = "Schließe den Vorgang ab oder gehe zurück"
+
 [home]
 tap_to_see_why = "Für Details tippen"
 no_second_system = "Kein Zweitsystem"
@@ -611,6 +615,8 @@ both_slots = "Die neue Version kommt in die recovery-Partition des Slots, der al
 reboot_to_use = "Starte nach dem Update ins Recovery neu, um die neue Version zu nutzen."
 
 [settings]
+orientation = "Bildschirmausrichtung"
+auto_rotate = "Automatisch drehen"
 light_mode = "Heller Modus"
 dark_mode = "Dunkler Modus"
 brightness = "Helligkeit"
@@ -637,6 +643,9 @@ edl_note = "Qualcomm-Notfall-Download"
 power_off = "Ausschalten"
 
 [specs]
+typical_capacity = "Akkukapazität (typisch)"
+gauge_capacity = "Auslegungskapazität (Sensor)"
+full_charge_capacity = "Kapazität bei voller Ladung"
 model = "Modell"
 processor = "Prozessor"
 ram = "RAM"

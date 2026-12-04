@@ -7,13 +7,15 @@ use skyward_sys::ueventd;
 use skyward_vab::Mounted;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -119,7 +121,7 @@ fn readied(program: &Started, libraries: Option<&Path>, known: &HashMap<String, 
 /// Start the program, wait until it ends and give how it ended.
 fn to_its_end(s: &Service, who: &Credentials, given: &Given) -> Result<ExitStatus> {
     let handed = given.make()?;
-    command(s, who, given, &handed).status().with_context(|| format!("run {}", s.path))
+    command(s, who, given, &handed)?.status().with_context(|| format!("run {}", s.path))
 }
 
 /// What init hands a program as it starts it besides what its line gives
@@ -375,7 +377,7 @@ fn supervise(s: &Service, who: &Credentials, given: &Given) -> ! {
 /// Start the program and wait for it to end.
 fn run(s: &Service, who: &Credentials, given: &Given) -> Result<String> {
     let handed = given.make()?;
-    let mut child = command(s, who, given, &handed).spawn().with_context(|| format!("start {}", s.path))?;
+    let mut child = command(s, who, given, &handed)?.spawn().with_context(|| format!("start {}", s.path))?;
     // The program has its sockets now, and as init does, the recovery
     // keeps none of them open itself.
     drop(handed);
@@ -389,9 +391,10 @@ fn run(s: &Service, who: &Credentials, given: &Given) -> Result<String> {
 /// variable that names it, finding its libraries where it names them, and
 /// as `who`. Where init sets it folders of libraries of its own, they are
 /// searched after those it is given here.
-fn command(s: &Service, who: &Credentials, given: &Given, handed: &[(String, OwnedFd)]) -> Command {
+fn command(s: &Service, who: &Credentials, given: &Given, handed: &[(String, OwnedFd)]) -> Result<Command> {
     let mut cmd = Command::new(&s.path);
     cmd.args(&s.args).current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.envs(&s.environment);
     let mut libraries = s.libraries.clone();
     for (name, value) in &given.environment {
         match name == LIBRARY_PATH {
@@ -409,12 +412,25 @@ fn command(s: &Service, who: &Credentials, given: &Given, handed: &[(String, Own
     }
     let who = who.clone();
     let sockets: Vec<RawFd> = handed.iter().map(|(_, socket)| socket.as_raw_fd()).collect();
+    let mounts = s.mounts.iter().map(|m| Ok((CString::new(m.source.as_str())?, CString::new(m.target.as_str())?)))
+        .collect::<Result<Vec<_>>>()?;
     // Only system calls run between the fork and the exec, on what was
     // worked out before it. The sockets are open in the recovery so that
     // no other program it starts gets them, and in the program about to
     // run they have to stay open through the exec.
     unsafe {
         cmd.pre_exec(move || {
+            // Receive unmounts from recovery without propagating private firmware binds back.
+            if !mounts.is_empty() && (libc::unshare(libc::CLONE_NEWNS) != 0
+                    || libc::mount(std::ptr::null(), c"/".as_ptr(), std::ptr::null(),
+                        libc::MS_REC | libc::MS_SLAVE, std::ptr::null()) != 0) {
+                return Err(io::Error::last_os_error());
+            }
+            for (source, target) in &mounts {
+                if libc::mount(source.as_ptr(), target.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
             for socket in &sockets {
                 if libc::fcntl(*socket, libc::F_SETFD, 0) != 0 {
                     return Err(io::Error::last_os_error());
@@ -423,60 +439,82 @@ fn command(s: &Service, who: &Credentials, given: &Given, handed: &[(String, Own
             who.take_on()
         })
     };
-    cmd
+    Ok(cmd)
 }
 
 /// Lock in memory every file the running programs have mapped or open on
 /// the `mounted` partitions, so they keep working once those partitions
 /// are written over, and give the mount points the files are on. The
 /// locked mappings stay for the rest of the recovery's life.
-pub fn pin(services: &[Service], mounted: &[Mounted]) -> Result<Vec<PathBuf>> {
-    let mut files = BTreeSet::new();
-    // A program run once has ended, and one between restarts has nothing in
-    // memory to keep either.
-    for s in services.iter().filter(|s| !s.oneshot) {
-        let Some(pid) = running(&s.path) else { continue };
+pub fn pin(services: &[Service], mounted: &[Mounted], supplicant: Option<&str>) -> Result<Vec<PathBuf>> {
+    // A detached mount can be shown again at a different path. Its inode
+    // and device stay the same while we hold it. Repeated installs then
+    // reuse the original lock instead of mapping the whole file again.
+    static PINNED: Mutex<BTreeSet<(u64, u64)>> = Mutex::new(BTreeSet::new());
+    let mut pinned = PINNED.lock().map_err(|_| anyhow::anyhow!("file pin lock poisoned"))?;
+    let mut points = HashMap::new();
+    for m in mounted {
+        let (major, minor) = skyward_block::devnum(&m.device)?;
+        points.insert(libc::makedev(major, minor) as u64, &m.mount_point);
+    }
+    let mut busy = BTreeSet::new();
+    let mut keep = |key: (u64, u64), path: &Path| -> Result<()> {
+        let Some(&point) = points.get(&key.0) else { return Ok(()) };
+        if !pinned.contains(&key) {
+            let f = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+            let md = f.metadata()?;
+            ensure!((md.dev(), md.ino()) == key, "{} changed during release", path.display());
+            if !md.is_file() { return Ok(()); }
+            if md.len() > 0 {
+                lock(&f, path, usize::try_from(md.len())?)?;
+                pinned.insert(key);
+            }
+        }
+        busy.insert(point.clone());
+        Ok(())
+    };
+    let pids: BTreeSet<_> = services.iter().filter(|s| !s.oneshot).map(|s| s.path.as_str())
+        .chain(supplicant).filter_map(running).chain([std::process::id()]).collect();
+    for pid in pids {
         let process = Process::new(pid as i32).with_context(|| format!("open process {pid}"))?;
-        for map in process.maps().with_context(|| format!("read the mappings of {}", s.path))? {
-            if let MMapPath::Path(p) = map.pathname {
-                files.insert(p);
+        for map in process.maps().with_context(|| format!("read mappings of {pid}"))? {
+            if matches!(map.pathname, MMapPath::Path(_)) && map.inode != 0 {
+                let dev = libc::makedev(map.dev.0 as u32, map.dev.1 as u32) as u64;
+                let (start, end) = map.address;
+                keep((dev, map.inode), &PathBuf::from(format!("/proc/{pid}/map_files/{start:x}-{end:x}")))?;
             }
         }
-        for fd in process.fd().with_context(|| format!("read the files {} has open", s.path))? {
-            if let FDTarget::Path(p) = fd.with_context(|| format!("read a file {} has open", s.path))?.target {
-                files.insert(p);
+        for fd in process.fd()? {
+            let fd = match fd {
+                Ok(fd) => fd,
+                Err(procfs::ProcError::NotFound(_)) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if let FDTarget::Path(_) = fd.target {
+                let path = PathBuf::from(format!("/proc/{pid}/fd/{}", fd.fd));
+                match fs::metadata(&path) {
+                    Ok(md) if md.is_file() => keep((md.dev(), md.ino()), &path)?,
+                    Ok(_) => (),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+                }
             }
         }
     }
-    let mut busy: Vec<PathBuf> = Vec::new();
-    for file in files {
-        let Some(m) = mounted.iter().find(|m| file.starts_with(&m.mount_point)) else { continue };
-        if !fs::metadata(&file).with_context(|| format!("stat {}", file.display()))?.is_file() {
-            continue;
-        }
-        lock(&file)?;
-        let _ = skyward_sys::kmsg(&format!("kept {} in memory", file.display()));
-        if !busy.contains(&m.mount_point) {
-            busy.push(m.mount_point.clone());
-        }
-    }
-    Ok(busy)
+    Ok(busy.into_iter().collect())
 }
 
-/// Map `path` whole and lock the mapping: its pages then stay in memory
-/// for every process that maps the file.
-fn lock(path: &Path) -> Result<()> {
-    let file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let len = file.metadata().with_context(|| format!("stat {}", path.display()))?.len() as usize;
-    if len == 0 {
-        return Ok(());
-    }
+/// Map the open inode whole and keep its pages resident for all of its
+/// consumers, including those in a private mount namespace.
+fn lock(file: &fs::File, path: &Path, len: usize) -> Result<()> {
     let at = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, file.as_raw_fd(), 0) };
     if at == libc::MAP_FAILED {
         return Err(io::Error::last_os_error()).with_context(|| format!("map {}", path.display()));
     }
     if unsafe { libc::mlock(at, len) } != 0 {
-        return Err(io::Error::last_os_error()).with_context(|| format!("lock {} in memory", path.display()));
+        let e = io::Error::last_os_error();
+        unsafe { libc::munmap(at, len) };
+        return Err(e).with_context(|| format!("lock {} in memory", path.display()));
     }
     Ok(())
 }
@@ -540,5 +578,111 @@ fn wait_for(pid: u32) -> Result<()> {
         if e.kind() != io::ErrorKind::Interrupted {
             return Err(e).context("wait on the pidfd");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "uses an isolated mount namespace and a disposable ext4 loop/dm fixture"]
+    fn repeat_release_of_a_held_mapping() -> Result<()> {
+        use skyward_block::{dm, mount};
+
+        // The child exits with its mlocks, just as a recovery does.
+        if let Some(at) = std::env::var_os("SKYWARD_RELEASE_TEST_DIR") {
+            let at = PathBuf::from(at);
+            let name = std::env::var("SKYWARD_RELEASE_TEST_DM")?;
+            ensure!(name.starts_with("skyward-release-test-") && at.starts_with("/tmp"), "expected a fixture");
+            let (_, minor) = dm::status(&name)?.context("missing fixture mapper")?;
+            let device = PathBuf::from(format!("/dev/block/dm-{minor}"));
+            let m = Mounted { partition: name, device, mount_point: at.clone(), filesystem: "ext4".into() };
+            let mounted = std::slice::from_ref(&m);
+            mount::mount_ro(&m.device, &at)?;
+            let file = fs::File::open(at.join("probe"))?;
+            let busy = pin(&[], mounted, None)?;
+            assert_eq!(busy, [at.clone()]);
+            skyward_vab::release_partitions(mounted, &busy)?;
+            drop(file);
+            assert!(mount::visible(&at)?.is_none());
+            // A stale view must not remove a device now held by just a pin.
+            assert!(skyward_vab::release_partitions(mounted, &[]).is_err());
+            mount::mount_ro(&m.device, &at)?;
+            let busy = pin(&[], mounted, None)?;
+            assert_eq!(busy, [at.clone()]);
+            skyward_vab::release_partitions(mounted, &busy)?;
+            assert!(dm::status(&m.partition)?.is_some());
+            return Ok(());
+        }
+
+        let run = |cmd: &mut Command| -> Result<()> {
+            let o = cmd.output()?;
+            ensure!(o.status.success(), "{cmd:?}: {} {}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            Ok(())
+        };
+        if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 ||
+            unsafe { libc::mount(std::ptr::null(), c"/".as_ptr(), std::ptr::null(), libc::MS_REC | libc::MS_PRIVATE, std::ptr::null()) } != 0 {
+            return Err(io::Error::last_os_error()).context("isolate fixture mounts");
+        }
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let folder = tmp.path().join("contents");
+        let at = tmp.path().join("mount");
+        fs::create_dir(&folder)?;
+        fs::create_dir(&at)?;
+        fs::write(folder.join("probe"), [0x22; 4096])?;
+        let image = tmp.path().join("fixture.img");
+        let size = 8 << 20;
+        fs::File::create(&image)?.set_len(size)?;
+        run(Command::new("/system/bin/mke2fs").args(["-q", "-F", "-t", "ext4", "-d"]).arg(&folder).arg(&image))?;
+        let block = skyward_block::loopdev::attach(&image, 0, size)?;
+        let result = (|| -> Result<()> {
+            let name = format!("skyward-release-test-{}", std::process::id());
+            let dev = skyward_block::devnum(&block)?;
+            let device = dm::create(&name, &[dm::Target::Linear { device: dev, sectors: size / 512, offset: 0 }], true)?;
+            let check = (|| -> Result<()> {
+                run(Command::new(std::env::current_exe()?)
+                    .args(["--exact", "services::tests::repeat_release_of_a_held_mapping", "--ignored", "--nocapture"])
+                    .env("SKYWARD_RELEASE_TEST_DIR", &at).env("SKYWARD_RELEASE_TEST_DM", &name))?;
+                mount::mount_ro(&device, &at)?;
+                let m = Mounted { partition: name.clone(), device: device.clone(), mount_point: at.clone(), filesystem: "ext4".into() };
+                let mounted = std::slice::from_ref(&m);
+                let raw = fs::File::open(&device)?;
+                ensure!(skyward_vab::release_partitions(mounted, &[]).is_err(), "expected the raw fd to prevent removal");
+                ensure!(mount::visible(&at)?.is_some_and(|v| v.device == skyward_block::devnum(&device).unwrap()),
+                        "failure to remove a held mapper left it invisible to a retry");
+                drop(raw);
+                skyward_vab::release_partitions(mounted, &[])?;
+                ensure!(dm::status(&name)?.is_none(), "unheld fixture stayed mapped");
+                Ok(())
+            })();
+            if mount::visible(&at)?.is_some() { mount::umount_detach(&at)?; }
+            if dm::status(&name)?.is_some() { dm::remove(&name)?; }
+            check
+        })();
+        run(Command::new("/system/bin/losetup").arg("-d").arg(block))?;
+        result
+    }
+
+    #[test]
+    #[ignore = "reads files mapped by the running sheng services without unmounting them"]
+    fn repeated_pin_reuses_locked_inodes() -> Result<()> {
+        let cfg = skyward_config::DeviceConfig::load("/skyward/device.toml")?;
+        let mounted = skyward_vab::mounted_partitions(skyward_vab::current_slot()?.context("no boot slot")?)?;
+        let wlan = cfg.wlan.as_ref().map(|w| w.supplicant.as_str());
+        let first = pin(&cfg.services, &mounted, wlan)?;
+        ensure!(first.iter().any(|p| p == Path::new("/mnt/system_ext")), "missed hardware directory's device");
+        let locked = || -> Result<String> {
+            fs::read_to_string("/proc/self/status")?.lines().find(|line| line.starts_with("VmLck:"))
+                .map(str::to_owned).context("no locked-memory count")
+        };
+        let before = locked()?;
+        // On the next operation the original service may have exited:
+        // only the recovery's own mlocks can identify its old mount.
+        assert_eq!(pin(&[], &mounted, None)?, first);
+        assert_eq!(pin(&cfg.services, &mounted, wlan)?, first);
+        assert_eq!(locked()?, before);
+        println!("held {first:?}, {before} across three preparations");
+        Ok(())
     }
 }

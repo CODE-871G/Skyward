@@ -70,6 +70,19 @@ mod tests {
     use crate::app::testing::*;
 
     #[test]
+    fn sheng_omits_edl_but_keeps_power_off_at_its_original_index() {
+        let cfg = skyward_config::DeviceConfig::parse(include_str!("../../../../devices/sheng.toml")).unwrap();
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Reboot, W, H, PPD);
+        app.configure_device(&cfg);
+        let frame = app.frame(&f, &i);
+        assert!(!frame.hits.iter().any(|h| h.action == Action::RebootTarget(4)));
+        assert!(frame.hits.iter().any(|h| h.action == Action::RebootTarget(5)));
+        tap(&mut app, &f, &i, Action::RebootTarget(5));
+        assert_eq!(swipe(&mut app, &f, &i, Confirm::Reboot), vec![Effect::Reboot(Target::PowerOff)]);
+    }
+
+    #[test]
     fn swiping_the_knob_reboots_to_the_chosen_target() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Reboot, W, H, PPD);

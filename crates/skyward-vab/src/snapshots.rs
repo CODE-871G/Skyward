@@ -299,6 +299,24 @@ impl Snapshots {
         Ok(Some(status))
     }
 
+    /// A recovery update engine cannot dispose of the last update's
+    /// file-backed COW images. Android removes them after the merge.
+    pub fn awaiting_file_cleanup(&self) -> Result<bool> {
+        if self.state()? != UpdateState::MergeCompleted {
+            return Ok(false);
+        }
+        let names = match self.list() {
+            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::NotFound) => return Ok(false),
+            result => result?,
+        };
+        for name in names {
+            if self.status(&name)?.cow_file_size != 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The share of the merge done, 0 to 1, from the snapshots the kernel
     /// is merging: their changes left to write back, of those there were as
     /// the merge began.
@@ -874,6 +892,22 @@ mod tests {
 
     fn partition(name: &str, attributes: u32) -> Partition {
         Partition { name: name.into(), attributes, group: 0, extents: vec![skyward_lp::Extent::Zero { sectors: 8 }] }
+    }
+
+    #[test]
+    fn a_merged_file_backed_snapshot_must_be_cleaned_by_android_before_the_next_ota() {
+        let dir = scratch("cleanup");
+        let snaps = Snapshots::lock_in(&dir, true).unwrap();
+        let part = SnapshotStatus { name: "product_b".into(), cow_file_size: 4096, ..Default::default() };
+        snaps.write_status(&part).unwrap();
+        assert!(!snaps.awaiting_file_cleanup().unwrap());
+        snaps.set_state(UpdateState::MergeCompleted, FailureCode::Ok, &|_| Ok(())).unwrap();
+        assert!(snaps.awaiting_file_cleanup().unwrap());
+        snaps.write_status(&SnapshotStatus { cow_partition_size: 4096, cow_file_size: 0, ..part }).unwrap();
+        assert!(!snaps.awaiting_file_cleanup().unwrap());
+        fs::remove_dir_all(dir.join(SNAPSHOTS)).unwrap();
+        assert!(!snaps.awaiting_file_cleanup().unwrap());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

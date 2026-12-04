@@ -581,6 +581,10 @@ wipe = "Hapus data"
 relabel = "Perbaiki konteks SELinux"
 filesystems = "Sistem file"
 
+[tablet]
+my_device = "Perangkat saya"
+busy = "Selesaikan operasi ini atau kembali dahulu"
+
 [home]
 tap_to_see_why = "Ketuk untuk lihat sebabnya"
 no_second_system = "Tidak ada sistem kedua"
@@ -606,6 +610,8 @@ both_slots = "Versi baru ditulis ke partisi recovery slot yang digunakan pada bo
 reboot_to_use = "Setelah diupdate, mulai ulang ke recovery untuk menggunakan versi baru."
 
 [settings]
+orientation = "Orientasi layar"
+auto_rotate = "Putar otomatis"
 light_mode = "Mode terang"
 dark_mode = "Mode gelap"
 brightness = "Kecerahan"
@@ -632,6 +638,9 @@ edl_note = "Download darurat Qualcomm"
 power_off = "Matikan daya"
 
 [specs]
+typical_capacity = "Kapasitas baterai (tipikal)"
+gauge_capacity = "Kapasitas desain (pengukur)"
+full_charge_capacity = "Kapasitas saat terisi penuh"
 model = "Model"
 processor = "Prosesor"
 ram = "RAM"

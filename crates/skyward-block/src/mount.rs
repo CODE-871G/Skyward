@@ -137,20 +137,17 @@ fn statvfs(path: &Path) -> io::Result<libc::statvfs> {
 mod sys {
     use super::{Kept, Visible, FILESYSTEMS};
     use anyhow::{bail, Context, Result};
-    use procfs::process::{all_processes, MMapPath, MountInfo, MountOptFields, Process};
+    use procfs::process::{all_processes, MMapPath, MountInfo, Process};
     use procfs::{ProcError, ProcResult};
     use std::collections::{BTreeSet, HashMap, HashSet};
     use std::ffi::CString;
     use std::fs;
     use std::io::ErrorKind;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
     use std::ptr::null;
-
-    /// Where mounts wait while the mount point above them is covered or
-    /// uncovered. It is on rootfs, which is private during the moves.
-    const PARK: &str = "/skyward/park";
 
     fn cstr(p: &Path) -> Result<CString> {
         CString::new(p.as_os_str().as_bytes()).with_context(|| format!("{} holds a NUL", p.display()))
@@ -166,6 +163,7 @@ mod sys {
     pub fn mount_ro(device: &Path, target: &Path) -> Result<&'static str> {
         let (src, dst) = (cstr(device)?, cstr(target)?);
         let mut refused = Vec::new();
+        let mut busy = None;
         for fs in FILESYSTEMS {
             let ty = CString::new(fs).expect("filesystem names hold no NUL");
             if unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), ty.as_ptr(), libc::MS_RDONLY, null()) } == 0 {
@@ -174,10 +172,17 @@ mod sys {
             let e = os_error();
             match e.raw_os_error() {
                 Some(libc::EINVAL | libc::ENODEV) => refused.push(format!("{fs}: {e}")),
+                // A detached but held ext4 superblock makes the kernel
+                // reject the earlier erofs probe with EBUSY. Its own
+                // filesystem can still mount read-only at the new point.
+                Some(libc::EBUSY) => busy = Some(e),
                 _ => {
                     return Err(e).with_context(|| format!("mount {} on {} as {fs}", device.display(), target.display()))
                 }
             }
+        }
+        if let Some(e) = busy {
+            return Err(e).with_context(|| format!("mount {} read-only on {}", device.display(), target.display()));
         }
         bail!("{} holds none of {} ({})", device.display(), FILESYSTEMS.join(", "), refused.join("; "))
     }
@@ -221,7 +226,8 @@ mod sys {
     }
 
     fn mounts() -> Result<Vec<MountInfo>> {
-        Ok(Process::myself()?.mountinfo()?.0)
+        // A recovery worker may have a mount namespace of its own.
+        Ok(Process::new(unsafe { libc::gettid() })?.mountinfo()?.0)
     }
 
     pub fn is_mount_point(path: &Path) -> Result<bool> {
@@ -353,63 +359,41 @@ mod sys {
         Ok(())
     }
 
-    fn move_mount(from: &Path, to: &Path) -> Result<()> {
-        if unsafe { libc::mount(cstr(from)?.as_ptr(), cstr(to)?.as_ptr(), null(), libc::MS_MOVE, null()) } != 0 {
-            return Err(os_error()).with_context(|| format!("move the mount on {} to {}", from.display(), to.display()));
-        }
-        Ok(())
-    }
-
-    #[derive(Default)]
-    struct Parked {
-        /// Original mount point and where it waits.
-        moved: Vec<(PathBuf, PathBuf)>,
-        /// Shared mounts made private for the moves.
-        privatized: Vec<PathBuf>,
-    }
-
-    /// Move the mounts directly below `target` to the park. The kernel moves
-    /// no mount whose parent is shared, so their parents and rootfs become
-    /// private until `unpark`.
-    fn park(target: &Path) -> Result<Parked> {
+    /// Hold the nested mounts by file descriptor without changing the propagation
+    /// of their parents. Making rootfs private severs the services' slave mounts.
+    fn park(target: &Path) -> Result<Vec<(PathBuf, OwnedFd)>> {
         let all = mounts()?;
         let below = |m: &MountInfo| m.mount_point.starts_with(target) && m.mount_point != target;
         let nested: HashSet<i32> = all.iter().filter(|m| below(m)).map(|m| m.mnt_id).collect();
-        // `pid` is the parent mount's id.
-        let top: Vec<&MountInfo> = all.iter().filter(|m| below(m) && !nested.contains(&m.pid)).collect();
-        let mut parked = Parked::default();
-        if top.is_empty() {
-            return Ok(parked);
+        let mut copies = Vec::new();
+        for m in all.iter().filter(|m| below(m) && !nested.contains(&m.pid)) {
+            const AT_RECURSIVE: u32 = 0x8000;
+            let flags = libc::OPEN_TREE_CLONE | libc::O_CLOEXEC as u32 | AT_RECURSIVE;
+            let fd = unsafe { libc::syscall(libc::SYS_open_tree, libc::AT_FDCWD, cstr(&m.mount_point)?.as_ptr(), flags) };
+            if fd < 0 {
+                return Err(os_error()).with_context(|| format!("keep the mount on {}", m.mount_point.display()));
+            }
+            copies.push((m.mount_point.clone(), unsafe { OwnedFd::from_raw_fd(fd as i32) }));
         }
-        let rootfs = all.iter().rev().find(|m| m.mount_point == Path::new("/")).map(|m| m.mnt_id);
-        let parents: HashSet<i32> = top.iter().map(|m| m.pid).chain(rootfs).collect();
-        for m in all.iter().filter(|m| parents.contains(&m.mnt_id)) {
-            if m.opt_fields.iter().any(|f| matches!(f, MountOptFields::Shared(_))) {
-                remount(&m.mount_point, libc::MS_PRIVATE, "private")?;
-                parked.privatized.push(m.mount_point.clone());
+        for (i, (home, _)) in copies.iter().enumerate() {
+            if let Err(e) = umount_detach(home) {
+                unpark(&copies[..i]).with_context(|| format!("after {e:#}"))?;
+                return Err(e);
             }
         }
-        for (i, m) in top.iter().enumerate() {
-            let at = Path::new(PARK).join(i.to_string());
-            fs::create_dir_all(&at).with_context(|| format!("create {}", at.display()))?;
-            move_mount(&m.mount_point, &at)?;
-            parked.moved.push((m.mount_point.clone(), at));
-        }
-        Ok(parked)
+        Ok(copies)
     }
 
-    fn unpark(parked: Parked) -> Result<()> {
-        for (home, at) in &parked.moved {
-            move_mount(at, home)?;
-            fs::remove_dir(at).with_context(|| format!("remove {}", at.display()))?;
+    fn unpark(parked: &[(PathBuf, OwnedFd)]) -> Result<()> {
+        const MOVE_MOUNT_F_EMPTY_PATH: u32 = 4;
+        let mut result = Ok(());
+        for (home, tree) in parked {
+            let dst = cstr(home)?;
+            if unsafe { libc::syscall(libc::SYS_move_mount, tree.as_raw_fd(), c"".as_ptr(), libc::AT_FDCWD, dst.as_ptr(), MOVE_MOUNT_F_EMPTY_PATH) } != 0 {
+                result = Err(os_error()).with_context(|| format!("put the mount back on {}", home.display()));
+            }
         }
-        if !parked.moved.is_empty() {
-            fs::remove_dir(PARK).with_context(|| format!("remove {PARK}"))?;
-        }
-        for p in &parked.privatized {
-            remount(p, libc::MS_SHARED, "shared")?;
-        }
-        Ok(())
+        result
     }
 
     /// Mount `device` read-only over `target` and keep the mounts below it on
@@ -420,17 +404,17 @@ mod sys {
         let fs = match mount_ro(device, target) {
             Ok(fs) => fs,
             Err(e) => {
-                unpark(parked).with_context(|| format!("after {e:#}"))?;
+                unpark(&parked).with_context(|| format!("after {e:#}"))?;
                 return Err(e);
             }
         };
-        if let Some((home, _)) = parked.moved.iter().find(|(home, _)| !home.is_dir()) {
+        if let Some((home, _)) = parked.iter().find(|(home, _)| !home.is_dir()) {
             let home = home.clone();
             umount(target)?;
-            unpark(parked)?;
+            unpark(&parked)?;
             bail!("{} has no {} to keep the mount there", device.display(), home.display());
         }
-        unpark(parked)?;
+        unpark(&parked)?;
         Ok(fs)
     }
 
@@ -446,21 +430,17 @@ mod sys {
     }
 
     fn under_parked(target: &Path, unmount: fn(&Path) -> Result<()>) -> Result<()> {
-        let mut parked = park(target)?;
+        let parked = park(target)?;
         if let Err(e) = unmount(target) {
-            unpark(parked).with_context(|| format!("after {e:#}"))?;
+            unpark(&parked).with_context(|| format!("after {e:#}"))?;
             return Err(e);
         }
-        // The mount on `target` that park may have made private is gone.
-        // What shows there now, if anything, is another mount, which park
-        // left as it was.
-        parked.privatized.retain(|p| p != target);
         // What shows at `target` now may lack a folder one of them was on,
         // as the recovery's own root lacks a phone partition's folders.
-        for (home, _) in &parked.moved {
+        for (home, _) in &parked {
             fs::create_dir_all(home).with_context(|| format!("make {} to keep the mount there", home.display()))?;
         }
-        unpark(parked)
+        unpark(&parked)
     }
 
     /// The programs that hold each filesystem, keyed by the (major, minor)

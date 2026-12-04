@@ -667,6 +667,10 @@ wipe = "Wipe data"
 relabel = "Fix SELinux contexts"
 filesystems = "Filesystems"
 
+[tablet]
+my_device = "My device"
+busy = "Finish this operation or go back first"
+
 [home]
 # Under the word that the second system did not start.
 tap_to_see_why = "Tap to see why"
@@ -694,6 +698,8 @@ both_slots = "The new version goes into the recovery partition of the slot that 
 reboot_to_use = "Once updated, reboot to recovery to use the new version."
 
 [settings]
+orientation = "Screen orientation"
+auto_rotate = "Auto-rotate"
 light_mode = "Light mode"
 dark_mode = "Dark mode"
 brightness = "Brightness"
@@ -723,6 +729,9 @@ power_off = "Power off"
 
 # The readings of the About and All specs pages.
 [specs]
+typical_capacity = "Battery capacity (typical)"
+gauge_capacity = "Design capacity (gauge)"
+full_charge_capacity = "Full charge capacity"
 model = "Model"
 processor = "Processor"
 ram = "RAM"

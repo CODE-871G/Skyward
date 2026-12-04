@@ -581,6 +581,10 @@ wipe = "清除数据"
 relabel = "修复 SELinux 上下文"
 filesystems = "文件系统"
 
+[tablet]
+my_device = "我的设备"
+busy = "请先完成当前操作或返回"
+
 [home]
 tap_to_see_why = "点按查看原因"
 no_second_system = "未安装第二系统"
@@ -606,6 +610,8 @@ both_slots = "新版本将写入下次启动所用槽位的 recovery 分区；�
 reboot_to_use = "更新完成后，重启到恢复模式即可使用新版本。"
 
 [settings]
+orientation = "屏幕方向"
+auto_rotate = "自动旋转"
 light_mode = "浅色模式"
 dark_mode = "深色模式"
 brightness = "亮度"
@@ -632,6 +638,9 @@ edl_note = "高通紧急下载模式"
 power_off = "关机"
 
 [specs]
+typical_capacity = "电池容量（典型）"
+gauge_capacity = "设计容量（驱动）"
+full_charge_capacity = "当前满充容量"
 model = "设备型号"
 processor = "处理器"
 ram = "运行内存"

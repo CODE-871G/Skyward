@@ -103,6 +103,7 @@ merged, super and the logical partitions in it are not flashed.
 
 | Device | Codename | Tested system version |
 | --- | --- | --- |
+| Xiaomi Pad 6S Pro 12.4 | `sheng` | OS3.0.306.0.WNXCNXM (China, Android 16) |
 | Xiaomi 17 Ultra | `nezha` | OS4.0.4.0.XPACNXM (Android 17) |
 | Xiaomi 13 Ultra | `ishtar` | OS3.0.308.0.WMACNXM (Android 16) |
 | REDMI K60 Pro | `socrates` | OS4.0.0.24.XMKCNXM (Android 17) |
@@ -140,7 +141,35 @@ not been verified.
 
 ## Installing Skyward
 
-Skyward needs an unlocked bootloader. Download the zip for your phone from
+Skyward needs an unlocked bootloader.
+
+### Xiaomi Pad 6S Pro (sheng)
+
+Download **Xiaomi Pad 6S Pro (sheng)** and compare the ZIP's SHA-256 with the
+digest on the [release page](https://github.com/CODE-871G/Skyward/releases/tag/v0.5.0).
+The following example is for the tested Chinese firmware and slot A. In bootloader
+fastboot, check that the product is `sheng` and the current slot is `a` before flashing.
+
+```sh
+fastboot getvar product
+fastboot getvar current-slot
+unzip skyward-v0.5.0-sheng-OS3.0.306.0.WNXCNXM.zip
+fastboot flash recovery_a skyward-v0.5.0-sheng-OS3.0.306.0.WNXCNXM.img
+fastboot reboot recovery
+```
+
+The tablet build reads the touch firmware and storage configuration from the
+installed firmware. After an official OTA over USB wrote the target slot directly,
+recovery on the old slot could no longer open `data`. Touch was also unavailable
+on that slot after a restart. Returning to slot A with its matching firmware
+restored touch. The EDL reboot option is disabled on this tablet.
+
+Get tablet updates from this fork's releases. The in-recovery Skyward update
+page checks the upstream repository.
+
+### Other devices
+
+Download the zip for your phone from
 [Releases](https://github.com/kirklin/skyward/releases), where each shows as the
 phone's model and codename, such as Xiaomi 17 Ultra (nezha). Check it against
 `SHA256SUMS`, unzip it, and flash the image inside to the recovery partition of
@@ -230,6 +259,8 @@ is built as a static program:
 ```sh
 RUSTFLAGS="-C target-feature=+crt-static" cargo ndk -t arm64-v8a --platform 30 build --release -p skyward-system-init --target-dir target/system-init
 ```
+
+For the tablet, use `devices/sheng.toml` in both packer commands and place the stock image in `target/stock/sheng/recovery.img`.
 
 The packer takes the stock recovery partition out of the build's full update
 package on Xiaomi's server, reading only the part of the package the partition is

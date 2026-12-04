@@ -591,6 +591,10 @@ wipe = "Limpar dados"
 relabel = "Corrigir contextos SELinux"
 filesystems = "Sistemas de arquivos"
 
+[tablet]
+my_device = "Meu dispositivo"
+busy = "Conclua a operação ou volte primeiro"
+
 [home]
 tap_to_see_why = "Toque para ver o motivo"
 no_second_system = "Nenhum segundo sistema"
@@ -616,6 +620,8 @@ both_slots = "A nova versão vai para a partição recovery do slot que inicia e
 reboot_to_use = "Depois de atualizar, reinicie no recovery para usar a nova versão."
 
 [settings]
+orientation = "Orientação da tela"
+auto_rotate = "Rotação automática"
 light_mode = "Modo claro"
 dark_mode = "Modo escuro"
 brightness = "Brilho"
@@ -642,6 +648,9 @@ edl_note = "Download de emergência da Qualcomm"
 power_off = "Desligar"
 
 [specs]
+typical_capacity = "Capacidade da bateria (típica)"
+gauge_capacity = "Capacidade de projeto (medidor)"
+full_charge_capacity = "Capacidade com carga completa"
 model = "Modelo"
 processor = "Processador"
 ram = "RAM"

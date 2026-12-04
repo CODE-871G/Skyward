@@ -10,7 +10,7 @@ mod partitions;
 pub mod snapshots;
 
 pub use partitions::{
-    can_remake, check_merge, map_slot, map_whole, mount_one, mount_partitions, mount_point, mounted_partitions, release_partitions,
+    can_remake, check_merge, map_slot, map_whole, mount_metadata, mount_one, mount_partitions, mount_partitions_with, mount_point, mounted_partitions, release_partitions,
     remake, settle, slot_bases, slot_names, slot_sizes, snapshots_mapped, start_merge, unmap_slot, unmap_whole, unmount_one,
     unmount_partitions, Mounted, Mounts, Remade, SlotMaps, Whole,
 };

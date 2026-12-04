@@ -28,6 +28,13 @@ impl App {
         self.refresh();
     }
 
+    pub fn term_resized(&mut self, rows: u16, cols: u16) {
+        if let Some(term) = &mut self.term {
+            term.resize(rows, cols);
+            self.refresh();
+        }
+    }
+
     /// What the shell wrote.
     pub fn term_output(&mut self, bytes: &[u8]) {
         let term = self.term.as_mut().expect("only a shell that started writes");
@@ -63,7 +70,8 @@ impl App {
             self.state.layer = Layer::Letters;
         }
         self.refresh();
-        let Some(term) = self.term.as_mut() else { return Vec::new() };
+        let Some(term) = self.term.as_mut() else { return Vec::new();
+        };
         if !term.running {
             return if cap == Cap::Enter { vec![Effect::StartShell(self.shell_folder.clone())] } else { Vec::new() };
         }

@@ -581,6 +581,10 @@ wipe = "データを消去"
 relabel = "SELinux コンテキストを修復"
 filesystems = "ファイルシステム"
 
+[tablet]
+my_device = "マイデバイス"
+busy = "操作を完了するか、先に戻ってください"
+
 [home]
 tap_to_see_why = "タップして原因を表示"
 no_second_system = "セカンドシステムなし"
@@ -606,6 +610,8 @@ both_slots = "新しいバージョンは、次回起動するスロットの re
 reboot_to_use = "アップデート後、リカバリモードへ再起動すると新しいバージョンを使用できます。"
 
 [settings]
+orientation = "画面の向き"
+auto_rotate = "自動回転"
 light_mode = "ライトモード"
 dark_mode = "ダークモード"
 brightness = "明るさ"
@@ -632,6 +638,9 @@ edl_note = "Qualcomm 緊急ダウンロード"
 power_off = "電源を切る"
 
 [specs]
+typical_capacity = "バッテリー容量（標準）"
+gauge_capacity = "設計容量（ゲージ）"
+full_charge_capacity = "満充電容量"
 model = "モデル"
 processor = "プロセッサ"
 ram = "RAM"

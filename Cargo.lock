@@ -2592,6 +2592,7 @@ dependencies = [
  "abootimg-oxide",
  "android-sparse-image",
  "anyhow",
+ "cc",
  "cms",
  "cpio",
  "flate2",
@@ -2787,6 +2788,7 @@ dependencies = [
  "quote",
  "serde",
  "serde_json",
+ "skyward-config",
  "skyward-info",
  "skyward-install",
  "skyward-net",
@@ -2945,8 +2947,7 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 [[package]]
 name = "tar"
 version = "0.4.46"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+source = "git+https://github.com/composefs/tar-rs?rev=38451cc19418dac850e46e9dc6fac0fae1247940#38451cc19418dac850e46e9dc6fac0fae1247940"
 dependencies = [
  "filetime",
  "libc",

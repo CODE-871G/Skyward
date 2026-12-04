@@ -5,6 +5,7 @@ use unicode_script::{Script, UnicodeScript};
 
 /// A feature or partition the search finds, and the page it opens.
 pub struct Entry {
+    pub requires_vibration: bool,
     pub title: Text,
     /// Where it lives, shown under the title.
     pub place: Text,
@@ -18,7 +19,12 @@ pub struct Entry {
 }
 
 const fn entry(title: Text, place: Text, screen: Screen, keys: Text) -> Entry {
-    Entry { title, place, screen, keys }
+    Entry { title, place, screen, keys, requires_vibration: false }
+}
+
+const fn vibration(mut item: Entry) -> Entry {
+    item.requires_vibration = true;
+    item
 }
 
 /// A title as the keyboard can type it: in small letters, each Latin
@@ -36,7 +42,7 @@ fn typed(title: &str) -> String {
 
 /// A partition, named the same in every language.
 const fn partition(name: &'static str, place: Text, screen: Screen) -> Entry {
-    Entry { title: same(name), place, screen, keys: same("") }
+    entry(same(name), place, screen, same(""))
 }
 
 const HOME: Text = page::HOME;
@@ -67,8 +73,8 @@ pub const ENTRIES: &[Entry] = &[
     entry(texts::settings::DARK_MODE, SETTINGS, Screen::Settings, keys::DARK_MODE),
     entry(texts::settings::SCREEN_BRIGHTNESS, SETTINGS, Screen::Settings, keys::BRIGHTNESS),
     entry(page::SCREEN_TIMEOUT, SETTINGS, Screen::ScreenOff, keys::SCREEN_TIMEOUT),
-    entry(texts::settings::VIBRATION_INTENSITY, SETTINGS, Screen::Settings, keys::VIBRATION_INTENSITY),
-    entry(texts::settings::TOUCH_VIBRATION, SETTINGS, Screen::Settings, keys::TOUCH_VIBRATION),
+    vibration(entry(texts::settings::VIBRATION_INTENSITY, SETTINGS, Screen::Settings, keys::VIBRATION_INTENSITY)),
+    vibration(entry(texts::settings::TOUCH_VIBRATION, SETTINGS, Screen::Settings, keys::TOUCH_VIBRATION)),
     entry(texts::settings::FILE_TRANSFER, SETTINGS, Screen::Settings, keys::FILE_TRANSFER),
     entry(page::LANGUAGE, SETTINGS, Screen::Language, keys::LANGUAGE),
     entry(page::TIME_ZONE, SETTINGS, Screen::TimeZone, keys::TIME_ZONE),
@@ -124,6 +130,10 @@ pub fn find(query: &str, l: Lang) -> Vec<&'static Entry> {
 /// a phone whose WLAN the recovery does not bring up has no WLAN page.
 pub fn find_on(query: &str, l: Lang, offers: impl Fn(Screen) -> bool) -> Vec<&'static Entry> {
     find(query, l).into_iter().filter(|e| offers(e.screen)).collect()
+}
+
+pub fn find_available(query: &str, l: Lang, offers: impl Fn(Screen) -> bool, vibration: bool) -> Vec<&'static Entry> {
+    find_on(query, l, offers).into_iter().filter(|e| vibration || !e.requires_vibration).collect()
 }
 
 #[cfg(test)]

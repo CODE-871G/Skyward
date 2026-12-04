@@ -32,6 +32,14 @@ pub struct State {
     /// pages tell how far each zone is from UTC.
     pub now: i64,
     pub vibrate: bool,
+    /// Hardware capability, independent of the saved touch-feedback preference.
+    pub supports_vibration: bool,
+    pub supports_edl: bool,
+    /// Use the tablet layout and offer tablet display preferences.
+    pub tablet: bool,
+    /// Follow the orientation sensor; off keeps the current direction.
+    pub auto_rotate: bool,
+    pub rotation: crate::rotation::Rotation,
     /// How strongly the motor taps, from 0 at the slider's left end to 1
     /// at its right.
     pub vibration: f32,
@@ -209,6 +217,11 @@ impl Default for State {
             system_zone: None,
             now: 0,
             vibrate: true,
+            supports_vibration: true,
+            supports_edl: true,
+            tablet: false,
+            auto_rotate: true,
+            rotation: crate::rotation::Rotation::Native,
             vibration: SLIDER_START,
             file_transfer: true,
             reboot: 0,

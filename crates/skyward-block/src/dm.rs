@@ -78,6 +78,17 @@ pub struct Line {
     pub text: String,
 }
 
+/// Whether an existing mapping has exactly the expected targets and extents.
+pub fn matches_table(table: &[Line], expected: &[Target]) -> bool {
+    let mut start = 0;
+    table.len() == expected.len() && table.iter().zip(expected).all(|(line, target)| {
+        let same = line.start == start && line.sectors == target.sectors()
+            && line.kind == target.kind() && line.text.trim_end() == target.params();
+        start += target.sectors();
+        same
+    })
+}
+
 // From <linux/dm-ioctl.h>.
 const DM_NAME_LEN: usize = 128;
 const DM_UUID_LEN: usize = 129;
@@ -444,6 +455,22 @@ mod tests {
     fn request_codes_match_the_kernel_header() {
         assert_eq!(DM_DEV_CREATE, 0xc138_fd03);
         assert_eq!(DM_TABLE_LOAD, 0xc138_fd09);
+    }
+
+    #[test]
+    fn compares_live_extent_before_reusing_a_mapping() {
+        let targets = [Target::Linear { sectors: 8, device: (8, 2), offset: 128 }, Target::Zero { sectors: 4 }];
+        let mut table = vec![
+            Line { start: 0, sectors: 8, kind: "linear".into(), text: "8:2 128".into() },
+            Line { start: 8, sectors: 4, kind: "zero".into(), text: String::new() },
+        ];
+        assert!(matches_table(&table, &targets));
+        table[0].text = "8:2 129".into();
+        assert!(!matches_table(&table, &targets));
+        table[0].text = "8:2 128".into();
+        table[1].start = 7;
+        assert!(!matches_table(&table, &targets));
+        assert!(!matches_table(&table[..1], &targets));
     }
 
     #[test]
